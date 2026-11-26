@@ -1741,16 +1741,54 @@ mod geometric_pyo3_impl {
                 None
             };
 
-        let constraint_path = if let Some(constraint_str) = scf_data.mol.geom.to_geometric_freeze_str() {
-            if scf_data.mol.ctrl.print_level > 0 {
-                println!("Fixed atoms detected, generating constraint file.");
+        // ── Constraints: structured [[geometric_pyo3.constraints]] entries +
+        //     REST-internal fixed atoms ([geom] fix flags), merged into ONE file ──
+        // geomeTRIC's parse_constraints is a line-state machine, so several mode
+        // sections ($set/$freeze/$scan) may appear in the same file and the
+        // rendered user constraints and the generated $freeze section
+        // concatenate cleanly.
+        // NOTE: geomeTRIC requires delocalized internal coordinates for any
+        // constraint (it raises a RuntimeError deep inside the optimizer for
+        // Cartesian/primitive coordinate systems), so coordsys is pre-checked
+        // here for an immediate, actionable error message.
+        let freeze_str = scf_data.mol.geom.to_geometric_freeze_str();
+        if (freeze_str.is_some() || !rust_params.constraints.is_empty())
+            && matches!(rust_params.coordsys.to_lowercase().as_str(), "cart" | "prim" | "tric-p")
+        {
+            panic!(
+                "Error:: Constraints (from [[geometric_pyo3.constraints]] or [geom] fix flags) \
+                 require delocalized internal coordinates. Please set coordsys = \"tric\" \
+                 (default), \"dlc\" or \"hdlc\", but got \"{}\".",
+                rust_params.coordsys
+            );
+        }
+        let user_constraint_str: Option<String> = rust_params.to_constraint_string();
+        if user_constraint_str.is_some() && scf_data.mol.ctrl.print_level > 0 {
+            println!("Structured constraints detected ([[geometric_pyo3.constraints]]), passing constraints to geomeTRIC.");
+        }
+        let constraint_path = match (user_constraint_str, freeze_str) {
+            (Some(mut user), freeze) => {
+                if !user.ends_with('\n') {
+                    user.push('\n');
+                }
+                if let Some(freeze_str) = freeze {
+                    user.push_str(&freeze_str);
+                }
+                let dir = std::env::temp_dir();
+                let path = dir.join(format!("rest_constraints_{}.txt", std::process::id()));
+                std::fs::write(&path, user).expect("Failed to write constraint file");
+                Some(path)
             }
-            let dir = std::env::temp_dir();
-            let path = dir.join(format!("rest_constraints_{}.txt", std::process::id()));
-            std::fs::write(&path, &constraint_str).expect("Failed to write constraint file");
-            Some(path)
-        } else {
-            None
+            (None, Some(constraint_str)) => {
+                if scf_data.mol.ctrl.print_level > 0 {
+                    println!("Fixed atoms detected, generating constraint file.");
+                }
+                let dir = std::env::temp_dir();
+                let path = dir.join(format!("rest_constraints_{}.txt", std::process::id()));
+                std::fs::write(&path, constraint_str).expect("Failed to write constraint file");
+                Some(path)
+            }
+            (None, None) => None,
         };
 
         let input = None;

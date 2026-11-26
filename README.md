@@ -1160,7 +1160,7 @@ fchk_writer = "rust"
 - `position`：取值String类型。分子体系的坐标，目前支持xyz格式。支持两种书写方式：
     - **标准格式**（所有原子均可自由弛豫）：`<elem> <x> <y> <z>`
     - **固定原子格式**（constraints）：`<elem> <fix> <x> <y> <z>`，其中`<fix>`取值0或1。`0`表示该原子固定在初始位置，`1`表示该原子允许弛豫
-    - **注意**：固定原子功能当前仅在 `opt_engine = "geometric-pyo3"` 构型优化引擎下生效。REST 会自动从 `fix` 信息生成 geometric 约束文件，冻结指定原子的 Cartesian 坐标。约束在内坐标（TRIC/DLC）空间生效，要求 `coordsys ≠ "cart"`（默认 `tric` 满足此要求）。
+    - **注意**：固定原子功能当前仅在 `opt_engine = "geometric-pyo3"` 构型优化引擎下生效。REST 会自动从 `fix` 信息生成 geometric 约束文件，冻结指定原子的 Cartesian 坐标。约束在内坐标（TRIC/DLC）空间生效，要求 `coordsys` 为 `"tric"`（缺省）、`"dlc"` 或 `"hdlc"`；`cart`/`prim`/`tric-p` 会在任务启动时被 REST **前置报错**拒绝。更一般的键长/键角/二面角约束见 `[geometric_pyo3]` 的 `constraints` 关键词（两者可并存，自动合并进同一约束文件）。
     - 一个混合格式的例子（H₂O-H₂O二聚体，固定donor水分子的O和一个H，其余自由）：
 `position = """
          O  0   0.000000     0.000000     0.000000
@@ -1376,7 +1376,7 @@ REST 提供两条独立的频率/热化学计算路径，请勿混淆：
 - `converge_dmax`：取值f64。最大构型变化的收敛阈值。缺省值：1.8e-3
 - `coordsys`：取值String。坐标系统设置。缺省值："tric"。如果有其他需求见geomeTRIC的官方说明：https://geometric.readthedocs.io/en/latest/
     - 可选项：`"tric"`（缺省，平动-转动内坐标，适合弱键复合物/团簇）、`"dlc"`（标准离域内坐标，按共价键连接性生成）、`"hdlc"`（混合 DLC，每原子补 Cartesian）、`"cart"`（纯笛卡尔）、`"prim"`/`"tric-p"`（不离域的原始内坐标）
-    - **约束优化（固定原子）仅支持 DLC 类坐标**（`tric`/`dlc`/`hdlc`）；`cart`/`prim`/`tric-p` 用约束时 geomeTRIC 会报错
+    - **约束优化（含固定原子与 `constraints` 结构化约束）仅支持 DLC 类坐标**（`tric`/`dlc`/`hdlc`）；`cart`/`prim`/`tric-p` 用约束时 REST 会在任务启动时**前置报错**（geomeTRIC 本身也只支持 DLC 类约束坐标）
 - `fac`：取值f64（可选）。geomeTRIC 成键判据中共价半径的乘性因子（`build_topology` 的 `Fac` 参数）。原子间距离 < `fac` ×（共价半径和）时判为成键，键图决定后续生成的内坐标（键长/键角/二面）数目。缺省值：不设置时沿用 geomeTRIC 缺省 1.2。
     - 对密堆积或含大阳离子的体系（如 SrTiO₃ 团簇、金属有机框架），缺省 1.2 可能将离子接触（如 Sr–O）误判为共价键，生成过多冗余内坐标；此时可降到 **0.9–1.0** 以减少内坐标数目
     - 取值过小（如 0.8）会漏掉真实共价键，需根据体系经验性调整；普通有机/小分子体系一般无需设置
@@ -1386,6 +1386,23 @@ REST 提供两条独立的频率/热化学计算路径，请勿混淆：
 - `check`：取值i32（可选）。每隔指定步数重建内坐标体系（geomeTRIC `--check` 选项）。缺省值：不设置时为 0（关闭）。
     - 随着优化进行、原子移动，DLC 离域基会逐渐与当前几何失配，导致 geomeTRIC 报告的 `Grad_T` 与真实力偏差越来越大。设置 `check`（如 `10`）可定期刷新内坐标体系，保持 `Grad_T` 的可靠性
     - 代价是每次重建会损失部分 BFGS Hessian 历史，可能略微增加收敛步数
+- `constraints`：取值为约束表数组（可选），`[[geometric_pyo3.constraints]]` 数组表（每条约束一个表）或 `[geometric_pyo3]` 内的行内数组 `constraints = [{...}, {...}]`，两种写法等价。用于**结构化约束优化**：固定键长/键角/二面角、约束笛卡尔坐标/质心平动/转动、质心间距离，以及约束扫描。REST 会将其渲染为 geomeTRIC 约束文件并与 `[geom]` 固定原子约束自动合并。每条约束支持以下字段：
+    - `mode`：取值String，约束模式，三者选一：
+        - `"freeze"`：把该坐标**冻结在当前值**（输入结构中的值）——优化全程保持不变。例如把某键长锁定在其初始长度、把某片段取向锁定
+        - `"set"`：把该坐标**驱动到目标值** `value`——优化收敛时该坐标精确等于目标值（其余自由度同时正常弛豫）。例如把键长拉到 1.5 Å、把键角设为 95°
+        - `"scan"`：**约束扫描**——`start` 到 `stop` 均匀取 `nsteps`（≥2）个格点，每个格点做一次完整约束优化（前一格点的结果作为下一格点的初猜）。多条 `scan` 约束构成**多维笛卡尔积网格**。输出 `scan-final.xyz`（全部格点结构）与 `<prefix>_scan-XXX.xyz`
+    - `type`：取值String，约束的坐标类型（`atoms` 涉及的原子数在括号中）：
+        - `"distance"`（2 原子）：键长。原子顺序仅影响标签，geomeTRIC 内部会按升序规范
+        - `"angle"`（3 原子）：键角，原子按 A-B-C 给出、角在中间原子 B 处
+        - `"dihedral"`（4 原子）：二面角，原子按 A-B-C-D 给出
+        - `"x"`/`"y"`/`"z"`/`"xy"`/`"xz"`/`"yz"`/`"xyz"`（1 组原子）：笛卡尔坐标约束。`atoms` 渲染为一个逗号连接的组（如 `[1,2,5]` → `1,2,5`），组内**每个原子各自**被约束该分量：freeze 时各自冻结于自己的当前值，set/scan 时全部设到同一目标值。数值单位 Å
+        - `"trans-x"`…`"trans-xyz"`（1 组原子）：平动约束。单原子等价于 x 族；**多原子时约束的是该组质心**的整体平动。数值单位 Å
+        - `"rotation"`（1 组原子）：转动约束。freeze 冻结该组的三个主轴转动角（保持取向）；set/scan 需附加 `axis = [ux, uy, uz]`（旋转轴）与角度值（单位度）
+        - `"centroid_distance"`（2 组原子）：两组原子**质心之间的距离**。改用 `atoms_a` 与 `atoms_b` 两个数组给出两组。数值单位 Å
+    - `atoms`：取值为 1-based 原子序号数组。`distance`/`angle`/`dihedral` 为逐个原子（顺序有意义）；x 族/`trans-*`/`rotation` 为逗号连接的组；`centroid_distance` 改用 `atoms_a`/`atoms_b`
+    - `value`：`"set"` 模式的目标值，数值或数组；分量数须与 `type` 匹配（如 `xy` 须给 2 个数）。键长/笛卡尔/质心距离单位 **Å**，键角/二面角/转角单位**度**
+    - `start`、`stop`、`nsteps`：`"scan"` 模式的起始值、终止值与格点数（`nsteps ≥ 2`），分量数同样须与 `type` 匹配
+    - **非法约束立即报错**：未知 `mode`/`type`、原子数或分量数不匹配、`freeze` 带 `value`、`scan` 缺 `nsteps` 等在输入解析阶段即 panic 退出（被静默忽略的约束会导致优化结果错误，REST 选择尽早暴露）
 - `transition`：取值bool，设置为true则开启过渡态搜索。缺省值为：false（对应于稳态搜索）
 - `hessian`：取值String。决定是否以及何时进行Hessian矩阵计算。**数值 Hessian**（由 geomeTRIC 通过有限差分梯度计算）和 **REST 解析 Hessian**（由 `analytic_hessian` 开关控制）二选一。
     - "never"：不做Hessian矩阵计算（缺省：稳态搜索）
@@ -1459,6 +1476,25 @@ REST 提供两条独立的频率/热化学计算路径，请勿混淆：
 	```
     - `fac = 0.9` 全局收紧成键判据；`radii = {"Sr" = 1.0}` 进一步把 Sr 的共价半径从 1.95 降到 1.0，精确去除 Sr–O 离子接触（两者可单独或组合使用）
     - `check = 10` 每 10 步重建内坐标体系，防止 DLC 离域基随几何变化而陈旧化
+- 例子六：结构化约束优化——把 O–H₁ 键长驱动到 1.1 Å、H₁–O–H₂ 键角冻结在当前值（其余自由度正常弛豫）
+    ```toml
+	[geometric_pyo3]
+	    maxiter = 100
+
+	[[geometric_pyo3.constraints]]
+	    mode = "set"
+	    type = "distance"
+	    atoms = [1, 2]
+	    value = 1.1
+
+	[[geometric_pyo3.constraints]]
+	    mode = "freeze"
+	    type = "angle"
+	    atoms = [2, 1, 3]
+	```
+    - `"set"` 把原子 1-2（O–H₁）键长驱动到 1.1 Å；`"freeze"` 把 2-1-3 角（H₁–O–H₂，角在中间原子 1 = O 处）冻结在输入结构中的当前值
+    - 键长扫描把第一条改为 `mode = "scan"` 并给出 `start = 1.1`、`stop = 1.3`、`nsteps = 5`：REST/geomeTRIC 逐格点做约束优化，输出 `scan-final.xyz` 与逐点结构
+    - 与 `[geom]` 固定原子（`<elem> <0> <x> <y> <z>`）可并存：两者自动合并进同一约束文件，适合"冻结骨架 + 驱动个别坐标"的场景
 
 # 内置分子动力学（MD / AIMD）
 
