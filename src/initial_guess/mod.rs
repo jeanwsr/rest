@@ -629,15 +629,16 @@ fn import_mode(target_scftype: &SCFType, source: SCFType) -> ImportMode {
 fn mo_overlap_matrix(c1: &MatrixFull<f64>, s: &MatrixFull<f64>, c2: &MatrixFull<f64>) -> MatrixFull<f64> {
     // BLAS-backed (was naive triple loops): tmp[ns,nao] = c1^T S; M[ns,ns] = tmp x c2
     let nao = s.size()[0];
-    let ns = c1.size()[1];
-    let mut tmp = uninit_matrix(ns, nao);
-    _dgemm(c1, (0..nao, 0..ns), 'T',
+    let n1 = c1.size()[1];
+    let n2 = c2.size()[1];
+    let mut tmp = uninit_matrix(n1, nao);
+    _dgemm(c1, (0..nao, 0..n1), 'T',
            s, (0..nao, 0..nao), 'N',
-           &mut tmp, (0..ns, 0..nao), 1.0, 0.0);
-    let mut m = uninit_matrix(ns, ns);
-    _dgemm(&tmp, (0..ns, 0..nao), 'N',
-           c2, (0..nao, 0..ns), 'N',
-           &mut m, (0..ns, 0..ns), 1.0, 0.0);
+           &mut tmp, (0..n1, 0..nao), 1.0, 0.0);
+    let mut m = uninit_matrix(n1, n2);
+    _dgemm(&tmp, (0..n1, 0..nao), 'N',
+           c2, (0..nao, 0..n2), 'N',
+           &mut m, (0..n1, 0..n2), 1.0, 0.0);
     m
 }
 
