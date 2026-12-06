@@ -117,11 +117,15 @@ pub fn decomp_j2c_cd(j2c: TsrView<f64>, threshold: Option<f64>, uplo: FlagUpLo, 
 /// Decompose the 2c-2e ERI matrix using Cholesky or eigen decomposition based on the specified
 /// threshold.
 pub fn get_j2c_decomp(mol: &CInt, device: &DeviceBLAS, j2c_decomp_option: J2CDecompOption) -> J2CDecompose {
-    let j2c = {
-        let (out, shape) = mol.integrate("int2c2e", "s1", None).into();
-        rt::asarray((out, shape.f(), device))
-    };
+    decompose_j2c(&integrate_j2c(mol, device), j2c_decomp_option)
+}
 
+pub(super) fn integrate_j2c(mol: &CInt, device: &DeviceBLAS) -> Tsr<f64> {
+    let (out, shape) = mol.integrate("int2c2e", "s1", None).into();
+    rt::asarray((out, shape.f(), device))
+}
+
+pub(super) fn decompose_j2c(j2c: &Tsr<f64>, j2c_decomp_option: J2CDecompOption) -> J2CDecompose {
     // first try cholesky decomposition, fall back by policy
     match j2c_decomp_option.policy {
         J2CDecompPolicy::Cd => decomp_j2c_cd(

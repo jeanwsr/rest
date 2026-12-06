@@ -5,6 +5,46 @@ use serde_inline_default::serde_inline_default;
 
 pub const J2C_THRESH: f64 = 1e-13;
 
+/// Per-call, rank-local RI preparation wall times. Report after the build so
+/// logging does not precede a timed collective.
+pub(crate) struct RiBuildTiming {
+    stages: Option<Vec<(&'static str, std::time::Duration)>>,
+}
+
+impl RiBuildTiming {
+    pub(crate) fn new() -> Self {
+        Self { stages: std::env::var("REST_XC_TIME").is_ok().then(Vec::new) }
+    }
+
+    pub(crate) fn measure<T>(&mut self, stage: &'static str, f: impl FnOnce() -> T) -> T {
+        let Some(stages) = &mut self.stages else { return f(); };
+        let start = std::time::Instant::now();
+        let value = f();
+        stages.push((stage, start.elapsed()));
+        value
+    }
+
+    pub(crate) fn report(
+        self,
+        path: &str,
+        omega: Option<f64>,
+        rank: Option<usize>,
+        nao: usize,
+        naux: usize,
+    ) {
+        if let Some(stages) = self.stages {
+            let omega = omega.map_or_else(|| "full".to_string(), |value| value.to_string());
+            let rank = rank.map_or_else(|| "local".to_string(), |value| value.to_string());
+            for (stage, elapsed) in stages {
+                eprintln!(
+                    "[ri-build-time] path={path} omega={omega} rank={rank} nao={nao} naux={naux} stage={stage} wall_s={:.6}",
+                    elapsed.as_secs_f64(),
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum J2CDecompPolicy {
@@ -224,9 +264,13 @@ pub fn generate_rimatr_bare_on_cint_prescreened(
 
     let device = DeviceBLAS::default();
 
-    let j2c_decomp = get_j2c_decomp(&aux, &device, j2c_decomp_option);
+    let mut timing = RiBuildTiming::new();
+    let j2c_decomp = {
+        let j2c = timing.measure("j2c_integrals", || integrate_j2c(&aux, &device));
+        timing.measure("j2c_decompose", || decompose_j2c(&j2c, j2c_decomp_option))
+    };
 
-    let j3c = {
+    let j3c = timing.measure("j3c_integrals", || {
         let (out, shape): (Vec<f64>, Vec<usize>) =
             if schwartz_threshold > 0.0 || keep.is_some() {
                 let engine =
@@ -248,13 +292,18 @@ pub fn generate_rimatr_bare_on_cint_prescreened(
                 CInt::integrate_cross("int3c2e", [&mol, &mol, &aux], "s2ij", None).into()
             };
         rt::asarray((out, shape.f(), &device))
-    };
+    });
 
     // With `keep` the rows already live on the compact space, and without it
     // they live on the full packed pair space; either way the metric solve can
     // run on the buffer as it is (both the Cholesky solve and the eigen path
     // act on one row at a time), so no compaction copy is needed here.
-    let cderi = get_solved_j3c(j3c, &j2c_decomp, false);
+    let cderi = timing.measure("j2c_solve", || get_solved_j3c(j3c, &j2c_decomp, false));
+    if timing.stages.is_some() {
+        let nao = mol.ao_loc().last().copied().unwrap_or(0);
+        let naux = cderi.shape()[1];
+        timing.report("serial", omega, None, nao, naux);
+    }
 
     let shape: [usize; 2] = cderi.shape().to_vec().try_into().unwrap();
     MatrixFull::from_vec(shape, cderi.into_shape(-1).into_vec()).unwrap()

@@ -2262,7 +2262,7 @@ impl SCF {
         let num_basis = self.mol.num_basis;
         let num_state = self.mol.num_state;
         let spin_channel = self.mol.spin_channel;
-        let dt1 = time::Local::now();
+        let dt1 = std::time::Instant::now();
         let vj = if self.mol.ctrl.isdf_new {
             self.generate_vj_ri_direct(None)
         } else {
@@ -2274,7 +2274,7 @@ impl SCF {
             }
         };
 
-        let dt2 = time::Local::now();
+        let dt2 = std::time::Instant::now();
         let scaling_factor = match self.scftype {
             SCFType::RHF => -0.5,
             _ => -1.0,
@@ -2294,9 +2294,12 @@ impl SCF {
         };
 
 
-        let dt3 = time::Local::now();
-        let timecost1 = (dt2.timestamp_millis()-dt1.timestamp_millis()) as f64 /1000.0;
-        let timecost2 = (dt3.timestamp_millis()-dt2.timestamp_millis()) as f64 /1000.0;
+        let dt3 = std::time::Instant::now();
+        let timecost1 = (dt2 - dt1).as_secs_f64();
+        let timecost2 = (dt3 - dt2).as_secs_f64();
+        if std::env::var("REST_XC_TIME").is_ok() {
+            println!("[jk-time] J {:.3}s | K {:.3}s (wall per iteration)", timecost1, timecost2);
+        }
         if self.mol.ctrl.print_level>2 {
             println!("The evaluation of Vj and Vk matrices cost {:10.2} and {:10.2} seconds, respectively",
                       timecost1,timecost2);
@@ -2500,14 +2503,14 @@ impl SCF {
         let mut vxc_total = 0.0;
         let mut vk_total = 0.0;
 
-        let t_entry = time::Local::now();
+        let t_entry = std::time::Instant::now();
 
         for i_spin in (0..spin_channel) {
             self.hamiltonian[i_spin] = self.h_core.clone();
         }
 
         // Coulomb J
-        let dt1 = time::Local::now();
+        let dt1 = std::time::Instant::now();
         // UKS in-core RI: J is linear in the density, so one contraction of the summed
         // density replaces two (the callers add every vj[..] to every spin channel).
         let j_from_summed_density = spin_channel == 2
@@ -2542,7 +2545,7 @@ impl SCF {
                 .zip(vj[1].data.par_iter()).for_each(|(h,v)| *h += v);
         }
 
-        let dt2 = time::Local::now();
+        let dt2 = std::time::Instant::now();
 
         // Standard hybrid exchange: K_total = hyb * K_full + (alpha-hyb) * K_erf
         // Since we have K_erfc (from SR rimatr), K_erf = K_full - K_erfc
@@ -2637,34 +2640,35 @@ impl SCF {
                 };
             }
         }
-        let dt3 = time::Local::now();
-        if std::env::var("REST_XC_TIME").is_ok() {
-            let j_s = (dt2.timestamp_millis() - dt1.timestamp_millis()) as f64 / 1000.0;
-            let k_s = (dt3.timestamp_millis() - dt2.timestamp_millis()) as f64 / 1000.0;
+        let dt3 = std::time::Instant::now();
+        let profile = std::env::var("REST_XC_TIME").is_ok();
+        if profile {
+            let j_s = (dt2 - dt1).as_secs_f64();
+            let k_s = (dt3 - dt2).as_secs_f64();
             println!("[jk-time] J {:.3}s | K {:.3}s (wall per iteration)", j_s, k_s);
         }
         if self.mol.dfadef.is_dfa_scf() {
             //let (exc,vxc) = self.generate_vxc_rayon_dm_only(1.0);
+            let vxc_start = std::time::Instant::now();
             let (_, exc,vxc) = if self.mol.ctrl.use_dm_only {
                 self.generate_vxc_mpi_rayon_dm_only(1.0, mpi_operator)
             } else {
                 self.generate_vxc_mpi_rayon(1.0, mpi_operator)
             };
             //let (exc,vxc) = self.generate_vxc(1.0);
-            let _ = utilities::timing(&dt3, Some("evaluate vxc total"));
-            if std::env::var("REST_XC_TIME").is_ok() {
-                let dt4 = time::Local::now();
-                let vxc_wall = (dt4.timestamp_millis() - dt3.timestamp_millis()) as f64 / 1000.0;
+            if profile {
+                let vxc_wall = vxc_start.elapsed().as_secs_f64();
                 println!("[vxc-wall] {:.3}s (wall per iteration)", vxc_wall);
-                let ms = |x: &chrono::DateTime<chrono::Local>, y: &chrono::DateTime<chrono::Local>| (y.timestamp_millis() - x.timestamp_millis()) as f64 / 1000.0;
-                println!("[hf-span] pre {:.3}s | j {:.3}s | k {:.3}s | vxc {:.3}s", ms(&t_entry, &dt1), ms(&dt1, &dt2), ms(&dt2, &dt3), ms(&dt3, &dt4));
+                println!("[hf-span] pre {:.3}s | j {:.3}s | k {:.3}s | vxc {:.3}s",
+                    (dt1 - t_entry).as_secs_f64(), (dt2 - dt1).as_secs_f64(),
+                    (dt3 - dt2).as_secs_f64(), vxc_wall);
             }
             if let Some((t_den, t_elem, t_gemm, t_scat, t_call, t_wmo, t_tmo, t_rhod, t_rhopg, t_rhopd, t_sig, t_libxc)) = crate::dft::xc_timing::report_and_reset() {
                 let skip_info = match crate::dft::batch_rho_cache::take_stats() {
                     Some((s, t)) => format!(" | batch-skip {}/{} ({:.1}%)", s, t, 100.0 * s as f64 / t as f64),
                     None => String::new(),
                 };
-                println!("[xc-time] density {:.3}s | elem {:.3}s | gemm {:.3}s | scatter {:.3}s | contract_total {:.3}s | den_wmo {:.3}s | den_tmo {:.3}s | den_rho {:.3}s | den_rhopg {:.3}s | den_rhopd {:.3}s | sigma {:.3}s | libxc {:.3}s{} (thread-seconds, divide by chunk count for wall)",
+                println!("[xc-time] density {:.3}s | elem {:.3}s | gemm {:.3}s | scatter {:.3}s | contract_total {:.3}s | den_wmo {:.3}s | den_tmo {:.3}s | den_rho {:.3}s | den_rhopg {:.3}s | den_rhopd {:.3}s | sigma {:.3}s | libxc {:.3}s{} (thread-seconds; rank-local sums)",
                     t_den, t_elem, t_gemm, t_scat, t_call, t_wmo, t_tmo, t_rhod, t_rhopg, t_rhopd, t_sig, t_libxc, skip_info);
             }
             for i_spin in (0..spin_channel) {
@@ -2684,12 +2688,12 @@ impl SCF {
 
         };
 
-        let dt4 = time::Local::now();
+        let dt4 = std::time::Instant::now();
 
         if let SCFType::ROHF = self.scftype {
             self.roothaan_hamiltonian = Some(self.generate_roothaan_fock(mpi_operator));
-            let dt5 = time::Local::now();
-            let timecost4 = (dt5.timestamp_millis()-dt4.timestamp_millis()) as f64 /1000.0;
+            let dt5 = std::time::Instant::now();
+            let timecost4 = (dt5 - dt4).as_secs_f64();
             if self.mol.ctrl.print_level > 2 {
                 println!("The evaluation of Roothaan effective Fock Matrix costs {:10.2} seconds.", timecost4);
             }
@@ -2724,10 +2728,9 @@ impl SCF {
             println!("The evaluation of Solvent potential costs {:10.2} seconds.", timecost_solv);
         }
 
-
-        let timecost1 = (dt2.timestamp_millis()-dt1.timestamp_millis()) as f64 /1000.0;
-        let timecost2 = (dt3.timestamp_millis()-dt2.timestamp_millis()) as f64 /1000.0;
-        let timecost3 = (dt4.timestamp_millis()-dt3.timestamp_millis()) as f64 /1000.0;
+        let timecost1 = (dt2 - dt1).as_secs_f64();
+        let timecost2 = (dt3 - dt2).as_secs_f64();
+        let timecost3 = (dt4 - dt3).as_secs_f64();
         if self.mol.ctrl.print_level>2 {
             println!("The evaluation of Vj, Vk and Vxc matrices cost {:10.2}, {:10.2} and {:10.2} seconds, respectively",
                       timecost1,timecost2, timecost3);
