@@ -8,12 +8,17 @@
 use anyhow::{bail, ensure, Context, Result};
 use cudarc::cublas::{sys, CudaBlas, Gemm, GemmConfig, StridedBatchedConfig};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig,
+    result::event, sys::CUevent_flags::CU_EVENT_DEFAULT, CudaContext, CudaEvent, CudaFunction, CudaSlice,
+    CudaStream, DevicePtr, DevicePtrMut, LaunchConfig,
     PushKernelArg,
 };
 use cudarc::nvrtc::{result as nvrtc_result, sys as nvrtc_sys, Ptx};
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
+use std::time::Instant;
+
+// The CUDA 12 cuBLAS default workspace recommendation for Volta and Turing.
+const BLAS_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
 
 const UNPACK: &str = r#"
 extern "C" __global__ void unpack_ri(const double *packed, double *full,
@@ -81,37 +86,89 @@ pub struct CudaRiK {
     weighted_batch: CudaSlice<f64>,
     products: CudaSlice<f64>,
     k: CudaSlice<f64>,
+    // The handle is destroyed before its workspace (fields drop in declaration order).
+    _blas_workspace: CudaSlice<u8>,
+    device_bytes: usize,
+    ri_upload_wall_ms: f64,
     nao: usize,
     naux: usize,
     nocc: usize,
     batch: usize,
 }
 
+/// Per-call timings in milliseconds, measured after the one-time RI upload.
+#[derive(Clone, Copy, Debug)]
+pub struct CudaRiKTiming {
+    /// Stream span for transfer of the weighted coefficients.
+    pub h2d_ms: f32,
+    /// Stream span enclosing tile, unpack, GEMM and SYRK.
+    pub compute_ms: f32,
+    /// Stream span for transfer of the full output matrix.
+    pub d2h_ms: f32,
+    /// Includes host weighting, kernel submission, synchronization and host packing.
+    pub host_wall_ms: f64,
+    /// Host elapsed time across weighted coefficient copy and stream completion.
+    pub coeff_htod_wall_s: f64,
+    /// Host elapsed time across output copy and stream completion, including any queued compute.
+    pub k_dtoh_wall_s: f64,
+    pub h2d_bytes: usize,
+    pub d2h_bytes: usize,
+}
+
+fn device_bytes(sizes: [usize; 6]) -> Result<usize> {
+    sizes.into_iter().try_fold(BLAS_WORKSPACE_BYTES, |total, elements| {
+        let bytes = elements.checked_mul(std::mem::size_of::<f64>())
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .context("RI-K allocation size overflow")?;
+        total.checked_add(bytes).context("RI-K total allocation size overflow")
+    })
+}
+
+fn check_budget(device: usize, batch: usize, required: usize, configured: Option<usize>, free: Option<usize>) -> Result<()> {
+    let available = configured.into_iter().chain(free).min();
+    if let Some(available) = available {
+        ensure!(required <= available,
+            "CUDA RI-K memory budget exceeded on device {device} for effective batch {batch}: \
+             required {required} bytes, available {available} bytes \
+             (configured limit: {configured:?}, free device memory: {free:?})");
+    }
+    Ok(())
+}
+
 impl CudaRiK {
     pub fn new(device: usize, nao: usize, naux: usize, nocc: usize, batch: usize, packed: &[f64]) -> Result<Self> {
+        Self::new_with_budget(device, nao, naux, nocc, batch, packed, None)
+    }
+
+    /// Cap RI-K's owned device buffers, including the explicit cuBLAS workspace.
+    /// Driver and library context storage is reflected in the free-memory query.
+    pub fn new_with_budget(
+        device: usize, nao: usize, naux: usize, nocc: usize, batch: usize, packed: &[f64],
+        budget_bytes: Option<usize>,
+    ) -> Result<Self> {
         // cudarc's dynamic loader can panic when a CUDA library is absent.
         // Translate that specific loading path into a regular device error.
-        std::panic::catch_unwind(|| Self::try_new(device, nao, naux, nocc, batch, packed))
+        std::panic::catch_unwind(|| Self::try_new(device, nao, naux, nocc, batch, packed, budget_bytes))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("CUDA library loading or device initialization failed")))
     }
 
-    fn try_new(device: usize, nao: usize, naux: usize, nocc: usize, batch: usize, packed: &[f64]) -> Result<Self> {
+    fn try_new(
+        device: usize, nao: usize, naux: usize, nocc: usize, batch: usize, packed: &[f64],
+        budget_bytes: Option<usize>,
+    ) -> Result<Self> {
         ensure!(nao > 0 && naux > 0 && nocc > 0 && batch > 0, "RI-K dimensions and batch must be positive");
         let _ = i32::try_from(device).context("CUDA device ordinal exceeds driver limit")?;
         let pair = nao.checked_add(1).and_then(|x| nao.checked_mul(x)).map(|x| x / 2)
             .context("AO pair count overflow")?;
         let ri_size = pair.checked_mul(naux).context("RI size overflow")?;
         ensure!(packed.len() == ri_size, "packed RI size mismatch: expected {ri_size}, got {}", packed.len());
-        ensure!(packed.iter().all(|v| v.is_finite()), "packed RI must be finite");
         let batch = batch.min(naux);
         let full = nao.checked_mul(nao).context("AO matrix size overflow")?;
         let expanded = full.checked_mul(batch).context("RI batch size overflow")?;
         let coeff = nao.checked_mul(nocc).context("coefficient size overflow")?;
         let products = coeff.checked_mul(batch).context("product size overflow")?;
-        for size in [ri_size, full, expanded, coeff, products] {
-            ensure!(size.checked_mul(std::mem::size_of::<f64>()).and_then(|bytes| isize::try_from(bytes).ok()).is_some(),
-                "RI-K allocation size overflow");
-        }
+        let device_bytes = device_bytes([ri_size, expanded, coeff, products, products, full])?;
+        check_budget(device, batch, device_bytes, budget_bytes, None)?;
         ensure!(u32::try_from(expanded).is_ok(), "RI batch exceeds CUDA launch limit");
         ensure!(u32::try_from(products).is_ok(), "coefficient batch exceeds CUDA launch limit");
         let _ = i32::try_from(nao).context("AO count exceeds cuBLAS limit")?;
@@ -123,30 +180,74 @@ impl CudaRiK {
 
         let context = CudaContext::new(device).with_context(|| format!("CUDA device {device}"))?;
         let stream = context.default_stream();
-        let blas = CudaBlas::new(stream.clone())?;
+        let blas = CudaBlas::new(stream.clone()).context("CUDA RI-K cuBLAS initialization")?;
         let (major, minor) = context.compute_capability()?;
         let module = context.load_module(native_cubin(major, minor)?)?;
         let unpack = module.load_function("unpack_ri")?;
         let tile = module.load_function("tile_coeff")?;
-        let ri = stream.clone_htod(packed)?;
+        let (free, _) = context.mem_get_info().context("querying free memory for CUDA RI-K")?;
+        check_budget(device, batch, device_bytes, budget_bytes, Some(free))?;
+        ensure!(packed.iter().all(|v| v.is_finite()), "packed RI must be finite");
+        let allocation_error = |name| format!(
+            "CUDA RI-K allocation {name} failed on device {device} \
+             (batch {batch}, {device_bytes} bytes planned, {free} bytes free at preflight)"
+        );
+        let mut blas_workspace = unsafe { stream.alloc::<u8>(BLAS_WORKSPACE_BYTES) }
+            .with_context(|| allocation_error("cuBLAS workspace"))?;
+        {
+            let (ptr, _use_workspace) = blas_workspace.device_ptr_mut(&stream);
+            // CUDA allocations have the alignment required by cuBLAS. The work
+            // area has this handle's lifetime and evaluate uses &mut self.
+            unsafe { sys::cublasSetWorkspace_v2(*blas.handle(), ptr as *mut _, BLAS_WORKSPACE_BYTES).result() }
+                .context("configuring CUDA RI-K cuBLAS workspace")?;
+        }
+        let mut ri = unsafe { stream.alloc(ri_size) }.with_context(|| allocation_error("packed RI"))?;
+        let upload_start = Instant::now();
+        stream.memcpy_htod(packed, &mut ri).context("uploading the packed RI tensor")?;
         // A caller-owned host slice may be pinned; do not return its borrow
         // until the asynchronous upload has completed.
-        stream.synchronize()?;
+        stream.synchronize().context("waiting for the packed RI upload")?;
+        let ri_upload_wall_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
         Ok(Self {
             ri,
-            full_batch: stream.alloc_zeros(expanded)?,
-            weighted_c: stream.alloc_zeros(coeff)?,
-            weighted_batch: stream.alloc_zeros(products)?,
-            products: stream.alloc_zeros(products)?,
-            k: stream.alloc_zeros(full)?,
+            full_batch: stream.alloc_zeros(expanded).with_context(|| allocation_error("expanded RI batch"))?,
+            weighted_c: stream.alloc_zeros(coeff).with_context(|| allocation_error("weighted coefficients"))?,
+            weighted_batch: stream.alloc_zeros(products).with_context(|| allocation_error("tiled coefficients"))?,
+            products: stream.alloc_zeros(products).with_context(|| allocation_error("RI products"))?,
+            k: stream.alloc_zeros(full).with_context(|| allocation_error("K output"))?,
+            _blas_workspace: blas_workspace, device_bytes, ri_upload_wall_ms,
             stream, blas, unpack, tile, nao, naux, nocc, batch,
         })
+    }
+
+    pub fn device_allocation_bytes(&self) -> usize {
+        self.device_bytes
+    }
+
+    pub fn ri_upload_bytes(&self) -> usize {
+        self.ri.len() * std::mem::size_of::<f64>()
+    }
+
+    pub fn ri_upload_wall_ms(&self) -> f64 {
+        self.ri_upload_wall_ms
     }
 
     /// `coeff` is column-major `[nao,nocc]`. `occ` is nonnegative; weighting
     /// by its square root occurs once per evaluation before the device upload.
     /// Returns `scaling * K` in packed upper-triangle order.
     pub fn evaluate(&mut self, coeff: &[f64], occ: &[f64], scaling: f64) -> Result<Vec<f64>> {
+        self.evaluate_inner(coeff, occ, scaling, false).map(|(values, _)| values)
+    }
+
+    pub fn evaluate_profiled(&mut self, coeff: &[f64], occ: &[f64], scaling: f64) -> Result<(Vec<f64>, CudaRiKTiming)> {
+        let (values, timing) = self.evaluate_inner(coeff, occ, scaling, true)?;
+        Ok((values, timing.expect("requested RI-K timing")))
+    }
+
+    fn evaluate_inner(
+        &mut self, coeff: &[f64], occ: &[f64], scaling: f64, profile: bool,
+    ) -> Result<(Vec<f64>, Option<CudaRiKTiming>)> {
+        let host_start = profile.then(Instant::now);
         ensure!(coeff.len() == self.nao * self.nocc, "coefficient size mismatch");
         ensure!(occ.len() == self.nocc, "occupation size mismatch");
         ensure!(scaling.is_finite(), "RI-K scaling must be finite");
@@ -156,10 +257,20 @@ impl CudaRiK {
             .flat_map(|(col, occupation)| col.iter().map(move |x| x * occupation.sqrt()))
             .collect();
         ensure!(weighted.iter().all(|v| v.is_finite()), "weighted coefficients overflowed");
-        self.stream.memcpy_htod(&weighted, &mut self.weighted_c)?;
+        let mark = |stream: &CudaStream| -> Result<Option<CudaEvent>> {
+            profile.then(|| stream.record_event(Some(CU_EVENT_DEFAULT))).transpose()
+                .context("recording a CUDA RI-K timing event")
+        };
+        let upload_start = mark(&self.stream)?;
+        let htod_start = profile.then(Instant::now);
+        self.stream.memcpy_htod(&weighted, &mut self.weighted_c).context("uploading weighted RI-K coefficients")?;
         // Keep this pageable host allocation alive until HtoD completion,
         // including all later CUDA-error exits.
-        self.stream.synchronize()?;
+        let upload_end = mark(&self.stream);
+        self.stream.synchronize().context("waiting for weighted RI-K coefficient upload")?;
+        let coeff_htod_wall_s = htod_start.map(|start| start.elapsed().as_secs_f64());
+        let upload_end = upload_end?;
+        let compute_start = mark(&self.stream)?;
         let coeff_size = (self.nao * self.nocc) as u64;
         let batch_arg = self.batch as u64;
         let mut tile = self.stream.launch_builder(&self.tile);
@@ -192,7 +303,8 @@ impl CudaRiK {
             };
             // Every batch reads a disjoint expanded matrix and writes a
             // disjoint product; the tiled coefficients have nonzero stride.
-            unsafe { self.blas.gemm_strided_batched(config, &self.full_batch, &self.weighted_batch, &mut self.products)? };
+            unsafe { self.blas.gemm_strided_batched(config, &self.full_batch, &self.weighted_batch, &mut self.products) }
+                .with_context(|| format!("CUDA RI-K cuBLAS GEMM at auxiliary column {start} (batch {count})"))?;
             let (a, _a_use) = self.products.device_ptr(&self.stream);
             let (k, _k_use) = self.k.device_ptr_mut(&self.stream);
             let beta = if start == 0 { 0.0 } else { 1.0 };
@@ -201,12 +313,76 @@ impl CudaRiK {
             unsafe {
                 sys::cublasDsyrk_v2(*self.blas.handle(), sys::cublasFillMode_t::CUBLAS_FILL_MODE_UPPER,
                     op_n, n, nocc * count as i32, &scaling, a as *const f64, n,
-                    &beta, k as *mut f64, n).result()?
-            };
+                    &beta, k as *mut f64, n).result()
+            }.with_context(|| format!("CUDA RI-K cuBLAS SYRK at auxiliary column {start} (batch {count})"))?;
         }
-        let full = self.stream.clone_dtoh(&self.k)?;
+        let compute_end = mark(&self.stream)?;
+        let dtoh_start = profile.then(Instant::now);
+        let full = self.stream.clone_dtoh(&self.k).context("downloading the RI-K output matrix")?;
+        let download_end = mark(&self.stream);
         // Do not read (or release) the host result while its copy is pending.
-        self.stream.synchronize()?;
-        Ok((0..self.nao).flat_map(|j| full[j * self.nao..j * self.nao + j + 1].iter().copied()).collect())
+        self.stream.synchronize().context("waiting for the RI-K output matrix")?;
+        let k_dtoh_wall_s = dtoh_start.map(|start| start.elapsed().as_secs_f64());
+        let download_end = download_end?;
+        let values = (0..self.nao).flat_map(|j| full[j * self.nao..j * self.nao + j + 1].iter().copied()).collect();
+        let timing = match (host_start, upload_start, upload_end, compute_start, compute_end, download_end) {
+            (Some(host), Some(h0), Some(h1), Some(c0), Some(c1), Some(d1)) => Some(CudaRiKTiming {
+                host_wall_ms: host.elapsed().as_secs_f64() * 1000.0,
+                coeff_htod_wall_s: coeff_htod_wall_s.expect("requested RI-K timing"),
+                k_dtoh_wall_s: k_dtoh_wall_s.expect("requested RI-K timing"),
+                // All events belong to the current context and have completed on this stream.
+                h2d_ms: unsafe { event::elapsed(h0.cu_event(), h1.cu_event())? },
+                compute_ms: unsafe { event::elapsed(c0.cu_event(), c1.cu_event())? },
+                d2h_ms: unsafe { event::elapsed(c1.cu_event(), d1.cu_event())? },
+                h2d_bytes: weighted.len() * std::mem::size_of::<f64>(),
+                d2h_bytes: full.len() * std::mem::size_of::<f64>(),
+            }),
+            _ => None,
+        };
+        Ok((values, timing))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_rejects_requested_batch_before_device_initialization() -> Result<()> {
+        let planned = BLAS_WORKSPACE_BYTES + 8 * (30 + 18 + 6 + 12 + 12 + 9);
+        let error = CudaRiK::new_with_budget(0, 3, 5, 2, 2, &[1.0; 30], Some(planned - 1))
+            .err()
+            .context("a one-byte budget shortfall must fail")?;
+        let message = error.to_string();
+        assert!(message.contains("effective batch 2"), "{message}");
+        assert!(message.contains(&format!("required {planned} bytes")), "{message}");
+        assert!(message.contains(&format!("available {} bytes", planned - 1)), "{message}");
+        assert!(check_budget(0, 2, planned, Some(planned), Some(planned - 1)).is_err());
+        check_budget(0, 2, planned, Some(planned), Some(planned))?;
+        assert!(device_bytes([usize::MAX; 6]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn budget_and_profile_with_cuda() -> Result<()> {
+        if std::env::var_os("REST_TEST_CUDA").is_none() {
+            eprintln!("skipping GPU test; set REST_TEST_CUDA=1 to require a device");
+            return Ok(());
+        }
+        let resident_bytes = BLAS_WORKSPACE_BYTES + 8 * (3 + 2 + 1 + 2 + 2 + 1);
+        let mut kernel = CudaRiK::new_with_budget(0, 1, 3, 1, 2, &[1.0, 2.0, 3.0], Some(resident_bytes))?;
+        assert_eq!(kernel.device_allocation_bytes(), resident_bytes);
+        assert_eq!(kernel.ri_upload_bytes(), 24);
+        assert!(kernel.ri_upload_wall_ms().is_finite());
+        let regular = kernel.evaluate(&[0.5], &[2.0], 1.0)?;
+        let (profiled, timing) = kernel.evaluate_profiled(&[0.5], &[2.0], 1.0)?;
+        assert!((regular[0] - 7.0).abs() < 1e-12);
+        assert_eq!(regular, profiled);
+        assert_eq!((timing.h2d_bytes, timing.d2h_bytes), (8, 8));
+        assert!([timing.h2d_ms, timing.compute_ms, timing.d2h_ms]
+            .into_iter().all(|elapsed| elapsed.is_finite() && elapsed >= 0.0));
+        assert!(timing.compute_ms > 0.0 && timing.host_wall_ms > 0.0);
+        println!("RI-K owned device allocation {resident_bytes} bytes, profiling {timing:?}");
+        Ok(())
     }
 }

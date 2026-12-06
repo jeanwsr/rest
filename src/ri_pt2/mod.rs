@@ -173,7 +173,7 @@ pub fn xdh_calculations(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>) 
     timerecords.count_start("xc_energy");
     let profile = std::env::var("REST_XC_TIME").is_ok();
     let t_exchange = profile.then(std::time::Instant::now);
-    let x_energy = scf_data.evaluate_exact_exchange_ri_v(mpi_operator);
+    let x_energy = scf_data.try_evaluate_exact_exchange_ri_v(mpi_operator)?;
     let t_xc_scf = profile.then(std::time::Instant::now);
     let xc_energy_scf = scf_data.evaluate_xc_energy(0, mpi_operator);
     let t_xc_xdh = profile.then(std::time::Instant::now);
@@ -704,6 +704,8 @@ pub fn oss_triplet_pt2_correlation(scf_data: &mut SCF, mpi_operator: &Option<MPI
     // rimatr path).
     let mut pt2_c = if scf_data.mol.ctrl.use_ri_symm {
         let ri3mo_mix = scf_data.ri3mo.take();
+        #[cfg(feature = "experimental-cuda-ri-k")]
+        scf_data.invalidate_cuda_ri_k_cache();
         let rimatr_mix = scf_data.rimatr.take();
         // ri3mo with the triplet pair sectors (occ up to max(homo), virt
         // from min(lumo)); the internal ROHF semi re-diagonalization

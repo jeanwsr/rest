@@ -18,6 +18,8 @@ mod fchk;
 pub mod print;
 mod pyrest_scf_io;
 pub mod scfrecord;
+#[cfg(feature = "experimental-cuda-ri-k")]
+mod cuda_ri_k;
 pub mod smear;
 pub mod util;
 pub mod occupation;
@@ -65,6 +67,8 @@ use tensors::BasicMatUp;
 #[pyclass]
 #[derive(Clone)]
 pub struct SCF {
+    #[cfg(feature = "experimental-cuda-ri-k")]
+    cuda_ri_k: cuda_ri_k::CudaRiKState,
     #[pyo3(get,set)]
     pub mol: Molecule,
     pub ovlp: MatrixUpper<f64>,
@@ -243,6 +247,8 @@ pub use self::mom_guard::MomStateReport;
 impl SCF {
     pub fn init_scf(mol: &Molecule) -> SCF {
         let mut scf_data = SCF {
+            #[cfg(feature = "experimental-cuda-ri-k")]
+            cuda_ri_k: Default::default(),
             mol: mol.clone(),
             ovlp: MatrixUpper::new(1,0.0),
             h_core: MatrixUpper::new(1,0.0),
@@ -437,6 +443,8 @@ impl SCF {
 
 
     pub fn prepare_necessary_integrals(&mut self, mpi_operator: &Option<MPIOperator>) {
+        #[cfg(feature = "experimental-cuda-ri-k")]
+        self.invalidate_cuda_ri_k_cache();
         // prepare standard two, three, and four-center integrals.
         // for ISDF integrals, they needs density grids, and thus should be prepared after the grid initialization
 
@@ -2258,7 +2266,8 @@ impl SCF {
             self.roothaan_hamiltonian = Some(self.generate_roothaan_fock(&None));
         }
     }
-    pub fn generate_hf_hamiltonian_ri_v(&mut self, mpi_operator: &Option<MPIOperator>) {
+    pub fn generate_hf_hamiltonian_ri_v(&mut self, mpi_operator: &Option<MPIOperator>) { self.try_generate_hf_hamiltonian_ri_v(mpi_operator).expect("RI-K Fock build failed"); }
+    pub fn try_generate_hf_hamiltonian_ri_v(&mut self, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<()> {
         let num_basis = self.mol.num_basis;
         let num_state = self.mol.num_state;
         let spin_channel = self.mol.spin_channel;
@@ -2287,7 +2296,7 @@ impl SCF {
             self.generate_vk_with_isdf_new(scaling_factor)
         } else {
             match self.algorithm_jk {
-                AlgorithmJK::RIIncore | AlgorithmJK::Separated(_, AlgorithmK::RIIncore) => if self.mol.ctrl.incremental_fock { incremental::cached_vk(self, scaling_factor, mpi_operator) } else { self.generate_vk_with_ri_v(scaling_factor, use_dm_only, mpi_operator) },
+                AlgorithmJK::RIIncore | AlgorithmJK::Separated(_, AlgorithmK::RIIncore) => if self.mol.ctrl.incremental_fock { incremental::cached_vk(self, scaling_factor, mpi_operator) } else { self.try_generate_vk_with_ri_v(scaling_factor, use_dm_only, mpi_operator)? },
                 AlgorithmJK::RIDirect | AlgorithmJK::Separated(_, AlgorithmK::RIDirect) => self.generate_vk_ri_direct(scaling_factor, use_dm_only, None, None),
                 _ => unreachable!("Other cases of algorithm_jk ({:?}) should have been ruled out. If this happens, it is a bug.", self.algorithm_jk),
             }
@@ -2329,6 +2338,7 @@ impl SCF {
         if let SCFType::ROHF = self.scftype {
             self.roothaan_hamiltonian = Some(self.generate_roothaan_fock(mpi_operator));
         }
+        Ok(())
     }
     pub fn generate_hf_hamiltonian_ri_v_dm_only(&mut self, mpi_operator: &Option<MPIOperator>) {
         let num_basis = self.mol.num_basis;
@@ -2495,7 +2505,8 @@ impl SCF {
         (exc_total, vxc_total)
 
     }
-    pub fn generate_ks_hamiltonian_ri_v(&mut self, mpi_operator: &Option<MPIOperator>) -> (f64,f64) {
+    pub fn generate_ks_hamiltonian_ri_v(&mut self, mpi_operator: &Option<MPIOperator>) -> (f64,f64) { self.try_generate_ks_hamiltonian_ri_v(mpi_operator).expect("RI-K Fock build failed") }
+    pub fn try_generate_ks_hamiltonian_ri_v(&mut self, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<(f64,f64)> {
         let num_basis = self.mol.num_basis;
         let num_state = self.mol.num_state;
         let spin_channel = self.mol.spin_channel;
@@ -2562,7 +2573,7 @@ impl SCF {
             if scaling_kfull.abs() > 1e-10 {
                 let use_dm_only = self.mol.ctrl.use_dm_only;
                 let vk_full = match self.algorithm_jk {
-                    AlgorithmJK::RIIncore | AlgorithmJK::Separated(_, AlgorithmK::RIIncore) => self.generate_vk_with_ri_v(scaling_kfull, use_dm_only, mpi_operator),
+                    AlgorithmJK::RIIncore | AlgorithmJK::Separated(_, AlgorithmK::RIIncore) => self.try_generate_vk_with_ri_v(scaling_kfull, use_dm_only, mpi_operator)?,
                     AlgorithmJK::RIDirect | AlgorithmJK::Separated(_, AlgorithmK::RIDirect) => self.generate_vk_ri_direct(scaling_kfull, use_dm_only, None, None),
                     _ => unreachable!("Other cases of algorithm_jk ({:?}) should have been ruled out. If this happens, it is a bug.", self.algorithm_jk),
                 };
@@ -2629,7 +2640,7 @@ impl SCF {
                     self.generate_vk_with_isdf_new(scaling_factor)
                 } else {
                     match self.algorithm_jk {
-                    AlgorithmJK::RIIncore | AlgorithmJK::Separated(_, AlgorithmK::RIIncore) => if self.mol.ctrl.incremental_fock { incremental::cached_vk(self, scaling_factor, mpi_operator) } else { self.generate_vk_with_ri_v(scaling_factor, use_dm_only, mpi_operator) },
+                    AlgorithmJK::RIIncore | AlgorithmJK::Separated(_, AlgorithmK::RIIncore) => if self.mol.ctrl.incremental_fock { incremental::cached_vk(self, scaling_factor, mpi_operator) } else { self.try_generate_vk_with_ri_v(scaling_factor, use_dm_only, mpi_operator)? },
                     AlgorithmJK::RIDirect | AlgorithmJK::Separated(_, AlgorithmK::RIDirect) => self.generate_vk_ri_direct(scaling_factor, use_dm_only, None, None),
                     _ => unreachable!("Other cases of algorithm_jk ({:?}) should have been ruled out. If this happens, it is a bug.", self.algorithm_jk),
                     }
@@ -2735,7 +2746,8 @@ impl SCF {
             println!("The evaluation of Vj, Vk and Vxc matrices cost {:10.2}, {:10.2} and {:10.2} seconds, respectively",
                       timecost1,timecost2, timecost3);
         };
-        (exc_total, vxc_total)
+        Ok((exc_total, vxc_total))
+
 
     }
 
@@ -3063,7 +3075,10 @@ impl SCF {
         total_energy
     }
 
-    pub fn generate_hf_hamiltonian(&mut self, mpi_operator: &Option<MPIOperator>) {
+    pub fn generate_hf_hamiltonian(&mut self, mpi_operator: &Option<MPIOperator>) { self.try_generate_hf_hamiltonian(mpi_operator).expect("Fock build failed"); }
+    pub fn try_generate_hf_hamiltonian(&mut self, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<()> {
+        #[cfg(feature = "experimental-cuda-ri-k")]
+        if self.cuda_ri_k_enabled() { self.validate_cuda_ri_k(mpi_operator)?; }
         let num_basis = self.mol.num_basis;
         let num_state = self.mol.num_state;
         let spin_channel = self.mol.spin_channel;
@@ -3073,7 +3088,7 @@ impl SCF {
             if self.mol.ctrl.eri_type.eq("analytic") {
                 self.generate_hf_hamiltonian_erifold4();
             } else if  self.mol.ctrl.eri_type.eq("ri_v") {
-                self.generate_hf_hamiltonian_ri_v(mpi_operator);
+                self.try_generate_hf_hamiltonian_ri_v(mpi_operator)?;
             }
         } else {
             if self.mol.ctrl.eri_type.eq("analytic") {
@@ -3082,7 +3097,7 @@ impl SCF {
                 exc_total = tmp_exc_total;
                 vxc_total = tmp_vxc_total;
             } else {
-                let (tmp_exc_total,tmp_vxc_total) = self.generate_ks_hamiltonian_ri_v(mpi_operator);
+                let (tmp_exc_total,tmp_vxc_total) = self.try_generate_ks_hamiltonian_ri_v(mpi_operator)?;
                 exc_total = tmp_exc_total;
                 vxc_total = tmp_vxc_total;
             }
@@ -3171,6 +3186,7 @@ impl SCF {
             _ => {}
         }
          
+        Ok(())
     }
 
     pub fn generate_roothaan_fock(&mut self, mpi_operator: &Option<MPIOperator>) -> MatrixUpper<f64> {
@@ -3297,7 +3313,10 @@ impl SCF {
         (tmp_energy - double_count) * 0.5
     }
 
-    pub fn evaluate_exact_exchange_ri_v(&self, mpi_operator: &Option<MPIOperator>) -> f64 {
+    pub fn evaluate_exact_exchange_ri_v(&self, mpi_operator: &Option<MPIOperator>) -> f64 { self.try_evaluate_exact_exchange_ri_v(mpi_operator).expect("exact exchange build failed") }
+    pub fn try_evaluate_exact_exchange_ri_v(&self, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<f64> {
+        #[cfg(feature = "experimental-cuda-ri-k")]
+        if self.cuda_ri_k_enabled() { self.validate_cuda_ri_k(mpi_operator)?; }
         let mut x_energy = 0.0;
         let use_dm_only = self.mol.ctrl.use_dm_only;
         //let mut vk = self.generate_vk_with_ri_v(1.0, use_dm_only);
@@ -3306,7 +3325,7 @@ impl SCF {
         }else{
             match self.algorithm_jk {
                 AlgorithmJK::RIDirect | AlgorithmJK::Separated(_, AlgorithmK::RIDirect) => self.generate_vk_ri_direct(1.0, use_dm_only, None, None),
-                AlgorithmJK::RIIncore | AlgorithmJK::Separated(_, AlgorithmK::RIIncore) => self.generate_vk_with_ri_v(1.0, use_dm_only, mpi_operator),
+                AlgorithmJK::RIIncore | AlgorithmJK::Separated(_, AlgorithmK::RIIncore) => self.try_generate_vk_with_ri_v(1.0, use_dm_only, mpi_operator)?,
                 _ => unreachable!("Other cases of algorithm_jk ({:?}) should have been ruled out. If this happens, it is a bug.", self.algorithm_jk),
             }
         };
@@ -3316,12 +3335,13 @@ impl SCF {
             let dm_upper = dm_s.to_matrixupper();
             x_energy += SCF::par_energy_contraction(&dm_upper, &vk[i_spin]);
         }
-        if self.mol.spin_channel==1 {
+        Ok(if self.mol.spin_channel==1 {
             // the factor of 0.5 is due to the use of full density matrix for the exchange energy evaluation
             x_energy*-0.5
         } else {
             x_energy*-1.0
-        }
+        })
+
     }
 
     pub fn evaluate_xc_energy(&mut self, iop: usize, mpi_operator: &Option<MPIOperator>) -> f64 {
@@ -3568,7 +3588,17 @@ impl SCF {
         vj_upper_with_ri_v(&self.ri3fn_isdf, dm, spin_channel, scaling_factor)
     }
 
+    pub fn try_generate_vk_with_ri_v(&self, scaling_factor: f64, use_dm_only: bool, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<Vec<MatrixUpper<f64>>> {
+        #[cfg(feature = "experimental-cuda-ri-k")]
+        if self.cuda_ri_k_enabled() { return self.try_cuda_ri_k(scaling_factor, use_dm_only, mpi_operator); }
+        Ok(self.generate_vk_with_ri_v_cpu(scaling_factor, use_dm_only, mpi_operator))
+    }
+
     pub fn generate_vk_with_ri_v(&self, scaling_factor: f64, use_dm_only: bool, mpi_operator: &Option<MPIOperator>) -> Vec<MatrixUpper<f64>> {
+        self.try_generate_vk_with_ri_v(scaling_factor, use_dm_only, mpi_operator).expect("RI-K build failed")
+    }
+
+    fn generate_vk_with_ri_v_cpu(&self, scaling_factor: f64, use_dm_only: bool, mpi_operator: &Option<MPIOperator>) -> Vec<MatrixUpper<f64>> {
         //let num_basis = self.mol.num_basis;
         //let num_state = self.mol.num_state;
         //let num_auxbas = self.mol.num_auxbas;
@@ -4121,6 +4151,8 @@ impl SCF {
             // deallocate the rimatr to save the memory, unless a later stage of this job
             // still contracts it (see `rimatr_needed_after_scf`)
             if !self.rimatr_needed_after_scf() {
+                #[cfg(feature = "experimental-cuda-ri-k")]
+                self.invalidate_cuda_ri_k_cache();
                 self.rimatr = None;
             }
             self.ri3mo = Some(ri3mo);
@@ -4270,6 +4302,8 @@ impl SCF {
             )
         }
         self.ri3mo_full = Some(ri3mo);
+        #[cfg(feature = "experimental-cuda-ri-k")]
+        self.invalidate_cuda_ri_k_cache();
         self.rimatr=None;
 
     }
@@ -5818,9 +5852,11 @@ pub fn vk_upper_with_ri_v_sync(
 pub fn scf(mol:Molecule, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<SCF> {
     let dt0 = time::Local::now();
 
+    if mol.ctrl.ri_jk.cuda_device.is_some() {
+        anyhow::bail!("CUDA RI-K is currently supported only by the CLI driver");
+    }
     let mut scf_data = SCF::build(mol, mpi_operator);
-
-    scf_without_build(&mut scf_data, mpi_operator);
+    try_scf_without_build(&mut scf_data, mpi_operator)?;
 
     let dt2 = time::Local::now();
     if scf_data.mol.ctrl.print_level>0 {
@@ -6794,7 +6830,13 @@ pub fn initialize_scf(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>) {
 
     time_mark.new_item("InitGuess", "Prepare initial guess");
     time_mark.count_start("InitGuess");
+    // Atomic and molecular initial guesses use the existing CPU path, including
+    // when this SCF object is reinitialized for another geometry.
+    #[cfg(feature = "experimental-cuda-ri-k")]
+    let suspended_cuda = scf_data.suspend_cuda_ri_k();
     initial_guess(scf_data, mpi_operator);
+    #[cfg(feature = "experimental-cuda-ri-k")]
+    scf_data.restore_cuda_ri_k(suspended_cuda);
 
     // Density-weighted row pruning (`ctrl.xc_dm_mask`): drop stored AO rows whose
     // density-weighted magnitude is negligible.  Runs once per initialization,
@@ -6850,7 +6892,16 @@ pub fn initialize_scf(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>) {
 
 }
 
-pub fn scf_without_build(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>) {
+pub fn scf_without_build(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>) { try_scf_without_build(scf_data, mpi_operator).expect("SCF failed"); }
+pub fn try_scf_without_build(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<()> {
+    #[cfg(feature = "experimental-cuda-ri-k")]
+    if scf_data.mol.ctrl.ri_jk.cuda_device.is_some() && !scf_data.cuda_ri_k_enabled() {
+        anyhow::bail!("CUDA RI-K was requested but has not been initialized");
+    }
+    #[cfg(not(feature = "experimental-cuda-ri-k"))]
+    if scf_data.mol.ctrl.ri_jk.cuda_device.is_some() {
+        anyhow::bail!("CUDA RI-K requested but experimental-cuda-ri-k feature is disabled");
+    }
     // refresh solvent with the initial-guess density, so that the first Fock
     // build below is already solvent-consistent (chkfile restart converges in
     // few iterations; also fixes the noiter path where solvent_scf stayed None)
@@ -6866,7 +6917,7 @@ pub fn scf_without_build(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>)
     if scf_data.mol.ctrl.solvent_enabled && scf_data.solvent_scf.is_none() {
         scf_data.refresh_solvent_with_mpi(mpi_operator);
     }
-    scf_data.generate_hf_hamiltonian(mpi_operator);
+    scf_data.try_generate_hf_hamiltonian(mpi_operator)?;
     scf_data.grad_dm = scf_data.get_grad_dm();
 
     let mut scf_records=ScfTraceRecord::initialize(&scf_data);
@@ -6886,7 +6937,7 @@ pub fn scf_without_build(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>)
     //let mut scf_continue = true;
     if scf_data.mol.ctrl.noiter {
         println!("Warning: the SCF iteration is skipped!");
-        return;
+        return Ok(());
     }
 
     // now prepare the input density matrix for the first iteration and initialize the records
@@ -6988,7 +7039,7 @@ pub fn scf_without_build(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>)
     while ! (scf_converge[0] || scf_converge[1]) {
         let dt1 = time::Local::now();
 
-        scf_records.prepare_next_input(scf_data, mpi_operator);
+        scf_records.try_prepare_next_input(scf_data, mpi_operator)?;
         // scf_data.grad_dm = scf_data.get_grad_dm();
 
         let dt1_1 = time::Local::now();
@@ -7110,7 +7161,7 @@ pub fn scf_without_build(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>)
     
                 // rebuild dependent quantities so subsequent SCF iterations are consistent
                 scf_data.generate_density_matrix();
-                scf_data.generate_hf_hamiltonian(mpi_operator);
+                scf_data.try_generate_hf_hamiltonian(mpi_operator)?;
                 scf_data.grad_dm = scf_data.get_grad_dm();
                 scf_data.diagonalize_hamiltonian(mpi_operator);
                 scf_data.generate_occupation();
@@ -7228,7 +7279,7 @@ pub fn scf_without_build(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>)
             scf_data.homo = homo;
             scf_data.lumo = lumo;
             scf_data.generate_density_matrix();
-            scf_data.generate_hf_hamiltonian(mpi_operator);
+            scf_data.try_generate_hf_hamiltonian(mpi_operator)?;
             scf_data.grad_dm = scf_data.get_grad_dm();
             scf_data.diagonalize_hamiltonian(mpi_operator);
             scf_data.generate_occupation();
@@ -7242,7 +7293,7 @@ pub fn scf_without_build(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>)
             // Energy at the converged density, taken with the route the solver
             // used, then hand the user's flags back before anything else reads
             // them.
-            scf_data.generate_hf_hamiltonian(mpi_operator);
+            scf_data.try_generate_hf_hamiltonian(mpi_operator)?;
             let final_energy = scf_data.scf_energy;
             let final_grad = scf_data.get_grad_dm();
             let grad_norm = norm(&final_grad[0], "l2");
@@ -7291,6 +7342,7 @@ pub fn scf_without_build(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>)
         scf_data.formated_eigenvectors();
     }
 
+    Ok(())
 }
 
 
@@ -7780,6 +7832,8 @@ impl SCF {
         self.ri3fn_isdf = None;
         self.tab_ao = None;
         self.m = None;
+        #[cfg(feature = "experimental-cuda-ri-k")]
+        self.invalidate_cuda_ri_k_cache();
         self.rimatr = None;
         self.rimatr_sr = None;
         self.rimatr_pair_screen = None;
