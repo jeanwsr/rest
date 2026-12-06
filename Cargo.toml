@@ -45,6 +45,7 @@ reqwest = { version = "0.10", default-features = false, features = ["blocking", 
 mpi = {version = "0.8", features = ["user-operations", "derive"], optional = true}
 # for cuda
 #cudarc = "0.10.0"
+cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["std", "driver", "cublas", "nvrtc", "cuda-12060", "fallback-dynamic-loading"] }
 rest_tensors = {path="../rest_tensors", default-features = false}
 rest_libcint = {path="../rest_libcint"}
 #liblbfgs = {path="../rust-lbfgs"}
@@ -86,6 +87,7 @@ features = ["generate-import-lib"]
 criterion = "0.4"
 
 [features]
+experimental-cuda-ri-k = ["dep:cudarc"]
 default = ["dftd3", "dftd4", "geometric-pyo3", "mpi", "librest2fch"]
 mpi = ["dep:mpi", "rest_tensors/mpi"]
 pexsi = ["mpi", "rest_tensors/pexsi"]
