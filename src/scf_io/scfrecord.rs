@@ -191,7 +191,21 @@ impl ScfTraceRecord {
     ///            - `s` is the overlap matrix  
     /// * **Ref**: P. Pulay, Improved SCF Convergence Acceleration, JCC, 1982, 3:556-560.
     ///
-    pub fn prepare_next_input(&mut self, scf: &mut SCF, mpi_operator: &Option<MPIOperator>) {
+    pub fn prepare_next_input(&mut self, scf: &mut SCF, mpi_operator: &Option<MPIOperator>) { self.try_prepare_next_input(scf, mpi_operator).expect("SCF Fock build failed"); }
+    pub fn try_prepare_next_input(&mut self, scf: &mut SCF, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<()> {
+        let profile = std::env::var("REST_XC_TIME").is_ok();
+        let start = profile.then(std::time::Instant::now);
+        let mut fock_time = std::time::Duration::ZERO;
+        let mut fock_calls = 0;
+        let mut build_fock = |scf: &mut SCF| -> anyhow::Result<()> {
+            let fock_start = profile.then(std::time::Instant::now);
+            scf.try_generate_hf_hamiltonian(mpi_operator)?;
+            if let Some(fock_start) = fock_start {
+                fock_time += fock_start.elapsed();
+                fock_calls += 1;
+            }
+            Ok(())
+        };
         let spin_channel = scf.mol.spin_channel;
         let start_pulay = self.start_diis_cycle;
         let alpha = self.mix_param;
@@ -252,7 +266,7 @@ impl ScfTraceRecord {
             }
         }
         if self.mixer.eq(&"direct") {
-            scf.generate_hf_hamiltonian(mpi_operator);
+            build_fock(scf)?;
             scf.grad_dm = scf.get_grad_dm();
         }
         else if self.mixer.eq(&"linear") 
@@ -262,7 +276,7 @@ impl ScfTraceRecord {
             if damping_applied {
                 // dynamic damping already set the input density above; only the Fock
                 // rebuild remains (its fixed mix_param mixing would double-damp)
-                scf.generate_hf_hamiltonian(mpi_operator);
+                build_fock(scf)?;
                 scf.grad_dm = scf.get_grad_dm();
             } else {
             let mut alpha = self.mix_param;
@@ -276,7 +290,7 @@ impl ScfTraceRecord {
                     .scaled_add(&residual_dm, alpha)
                     .unwrap();
             }
-            scf.generate_hf_hamiltonian(mpi_operator);
+            build_fock(scf)?;
             scf.grad_dm = scf.get_grad_dm();
             }
         } else if self.mixer.eq(&"diis") && self.num_iter>=start_pulay {
@@ -292,7 +306,7 @@ impl ScfTraceRecord {
             let dt1 = time::Local::now();
 
             let dt_hf = std::time::Instant::now();
-            scf.generate_hf_hamiltonian(mpi_operator);
+            build_fock(scf)?;
             let t_hf = dt_hf.elapsed().as_secs_f64();
             let dt_g = std::time::Instant::now();
             scf.grad_dm = scf.get_grad_dm();
@@ -500,7 +514,7 @@ impl ScfTraceRecord {
                         .scaled_add(&residual_dm, alpha)
                         .unwrap();
                 }
-                scf.generate_hf_hamiltonian(mpi_operator);
+                build_fock(scf)?;
                 level_shift_applied = false;
                 self.start_diis_cycle = self.num_iter + 8;
                 self.target_vector =  Vec::<[MatrixFull<f64>;2]>::new();
@@ -517,7 +531,7 @@ impl ScfTraceRecord {
             // EDIIS: energy-DIIS per Kudin, Scuseria, Cancès, JCP 2002.
             // Fock mixing F̃ = ΣcᵢFᵢ is used for BOTH HF and DFT (the paper
             // shows DFT nonlinearity is negligible for convergence acceleration).
-            scf.generate_hf_hamiltonian(mpi_operator);
+            build_fock(scf)?;
             scf.grad_dm = scf.get_grad_dm();
             let cur_density = [scf.density_matrix[0].clone(),
                 if spin_channel>1 { scf.density_matrix[1].clone() } else { MatrixFull::empty() }];
@@ -560,7 +574,7 @@ impl ScfTraceRecord {
             }
             level_shift_applied = false;
         } else if self.mixer.eq(&"ediis+diis") && self.num_iter>=start_pulay {
-            scf.generate_hf_hamiltonian(mpi_operator);
+            build_fock(scf)?;
             scf.grad_dm = scf.get_grad_dm();
             if let Some(ls_val) = scf.mol.ctrl.level_shift {
                 let dsf = match scf.scftype { SCFType::RHF|SCFType::ROHF => 0.5, SCFType::UHF => 1.0 };
@@ -639,14 +653,14 @@ impl ScfTraceRecord {
                         let rd = self.density_matrix[1][i_spin].sub(&self.density_matrix[0][i_spin]).unwrap();
                         scf.density_matrix[i_spin] = self.density_matrix[0][i_spin].scaled_add(&rd, alpha).unwrap();
                     }
-                    scf.generate_hf_hamiltonian(mpi_operator);
+                    build_fock(scf)?;
                     level_shift_applied = false;
                     self.target_vector.clear(); self.error_vector.clear();
                     self.ediis_density.clear(); self.ediis_energy.clear(); self.ediis_fock.clear();
                 }
             }
         } else if self.mixer.eq(&"adiis+diis") && self.num_iter>=start_pulay {
-            scf.generate_hf_hamiltonian(mpi_operator);
+            build_fock(scf)?;
             scf.grad_dm = scf.get_grad_dm();
             if let Some(ls_val) = scf.mol.ctrl.level_shift {
                 let dsf = match scf.scftype { SCFType::RHF|SCFType::ROHF => 0.5, SCFType::UHF => 1.0 };
@@ -725,7 +739,7 @@ impl ScfTraceRecord {
                         let rd = self.density_matrix[1][i_spin].sub(&self.density_matrix[0][i_spin]).unwrap();
                         scf.density_matrix[i_spin] = self.density_matrix[0][i_spin].scaled_add(&rd, alpha).unwrap();
                     }
-                    scf.generate_hf_hamiltonian(mpi_operator);
+                    build_fock(scf)?;
                     level_shift_applied = false;
                     self.target_vector.clear(); self.error_vector.clear();
                     self.ediis_density.clear(); self.ediis_energy.clear(); self.ediis_fock.clear();
@@ -764,6 +778,18 @@ impl ScfTraceRecord {
                     }
                 }
         }
+        if let Some(start) = start {
+            let total = start.elapsed();
+            let rank = mpi_operator.as_ref().map_or(0, |op| op.rank);
+            let iter = self.num_iter;
+            eprintln!(
+                "[scf-prepare-time] rank={rank} iter={iter} total_s={:.6} fock_s={:.6} other_s={:.6} fock_calls={fock_calls}",
+                total.as_secs_f64(),
+                fock_time.as_secs_f64(),
+                (total - fock_time).as_secs_f64(),
+            );
+        }
+        Ok(())
     }
 
     pub fn refresh(&mut self) {

@@ -171,13 +171,27 @@ pub fn xdh_calculations(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>) 
     timerecords.new_item("ao2mo", "for the generation of RI3MO");
 
     timerecords.count_start("xc_energy");
-    let x_energy = scf_data.evaluate_exact_exchange_ri_v(mpi_operator);
+    let profile = std::env::var("REST_XC_TIME").is_ok();
+    let t_exchange = profile.then(std::time::Instant::now);
+    let x_energy = scf_data.try_evaluate_exact_exchange_ri_v(mpi_operator)?;
+    let t_xc_scf = profile.then(std::time::Instant::now);
     let xc_energy_scf = scf_data.evaluate_xc_energy(0, mpi_operator);
+    let t_xc_xdh = profile.then(std::time::Instant::now);
     let xc_energy_xdh = scf_data.evaluate_xc_energy(1, mpi_operator);
+    let t_end = profile.then(std::time::Instant::now);
     scf_data.energies.insert(String::from("x_hf"), vec![x_energy]);
     scf_data.energies.insert(String::from("xc_energy_scf"), vec![xc_energy_scf]);
     scf_data.energies.insert(String::from("xc_energy_xdh"), vec![xc_energy_xdh]);
     timerecords.count("xc_energy");
+    if let (Some(exchange), Some(scf), Some(xdh), Some(end)) = (t_exchange, t_xc_scf, t_xc_xdh, t_end) {
+        let rank = mpi_operator.as_ref().map_or(0, |op| op.rank);
+        eprintln!(
+            "[xdh-time] rank={rank} x_hf_s={:.6} xc_scf_s={:.6} xc_xdh_s={:.6}",
+            (scf - exchange).as_secs_f64(),
+            (xdh - scf).as_secs_f64(),
+            (end - xdh).as_secs_f64(),
+        );
+    }
 
     // If post_ai_correction (e.g. SCC15) will run after xdh_calculations,
     // pre-compute the PBE exchange energy it needs, since we are about to
@@ -690,6 +704,8 @@ pub fn oss_triplet_pt2_correlation(scf_data: &mut SCF, mpi_operator: &Option<MPI
     // rimatr path).
     let mut pt2_c = if scf_data.mol.ctrl.use_ri_symm {
         let ri3mo_mix = scf_data.ri3mo.take();
+        #[cfg(feature = "experimental-cuda-ri-k")]
+        scf_data.invalidate_cuda_ri_k_cache();
         let rimatr_mix = scf_data.rimatr.take();
         // ri3mo with the triplet pair sectors (occ up to max(homo), virt
         // from min(lumo)); the internal ROHF semi re-diagonalization

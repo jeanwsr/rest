@@ -230,6 +230,22 @@ guessfile = "my_checkpoint.rchk"
 
 **与其他关键词的关系**：`algorithm_jk`/`algorithm_j`/`algorithm_k` 决定 $Y_{\mu\nu,P}$ 是常驻内存（`ri-incore`）还是即算即用（`ri-direct`），`j2c_decomp` 决定 $Y$ 的构造方式，两者正交、可自由组合。`ri-incore` 需要约 $0.5\,n_{ao}^2 n_{aux}$ 个双精度数的存储，通常是内存峰值的主要来源。
 
+### 单卡 CUDA RI-K（实验功能）
+
+在 REST 构建工作区运行 `cargo build -p rest --release --features experimental-cuda-ri-k`。使用 CUDA 12 的驱动、cuBLAS 和 NVRTC，将以下选项加入闭壳层分子单点输入，按通常方式运行 `rest -i ctrl.in`。
+
+```toml
+[ctrl.ri_jk]
+cuda_device = 0              # CUDA_VISIBLE_DEVICES 中的逻辑编号
+cuda_batch_size = 8          # 一批展开的辅助列数，默认 8
+pair_screen_threshold = 0.0
+# cuda_memory_mb = 8192      # 可选，以 MiB 限制 RI-K 设备分配
+```
+
+省略 `cuda_device` 时使用 CPU。单卡路径支持完整 AO 对、实数整数占据的 RHF 和全局杂化 KS，要求有效算法为 in-core RI 并关闭 `incremental_fock`。使用单进程启动。初猜在 CPU 上完成，随后的轨道 K 和 XYG3 收敛后的精确交换共用设备 RI。J、Vxc 和相关能沿用输入选定的路径。设置 `REST_RI_K_PROFILE=1` 可记录交换矩阵调用的传输字节和 CUDA event 时间。
+
+开发者可在有 CUDA 设备的节点运行 `REST_TEST_CUDA=1 cargo test -p rest --features experimental-cuda-ri-k --test test_ri_k_packed_reference --test test_cuda_ri_k_molecule`。水二聚体的 CLI 对照还需要一个关闭 CUDA feature 的 REST 可执行文件。运行 `python3 tests/verify_cuda_ri_k_cli.py --help` 查看参数。
+
 ## 自洽场计算相关关键词（Keyword）
 - `max_scf_cycle`: 取值i32。自洽场运算的最大迭代循环数。缺省为100
 - `noiter`: 取值布尔类型。是否跳过自洽场运算。缺省为false

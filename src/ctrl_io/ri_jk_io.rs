@@ -62,6 +62,15 @@ pub enum AlgorithmJ {
 #[serde_inline_default]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RIJKOption {
+    /// Visible CUDA device for experimental orbital RI-K. Omit to run on the CPU.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_device: Option<usize>,
+    /// Maximum number of auxiliary columns expanded per GPU batch.
+    #[serde_inline_default(8)]
+    pub cuda_batch_size: usize,
+    /// Optional cap in MiB on RI-K device allocations, in addition to available memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_memory_mb: Option<usize>,
     /// Integral neglect threshold (Hartree) of the Schwartz screening. A (shell pair, aux shell)
     /// block enters the evaluation only when its bound Coulomb contribution reaches this
     /// threshold. Default is `1e-12`.
@@ -105,11 +114,44 @@ pub struct RIJKOption {
 impl Default for RIJKOption {
     fn default() -> Self {
         RIJKOption {
+            cuda_device: None,
+            cuda_batch_size: 8,
+            cuda_memory_mb: None,
             schwartz_threshold: 1e-12,
             schwartz_overlap_tol2: 1e-24,
             pair_screen_threshold: 0.0,
             c3_screen_threshold: 0.0,
         }
+    }
+}
+
+impl RIJKOption {
+    /// Convert the user's device budget to the byte units used by the allocator.
+    pub fn cuda_budget_bytes(&self) -> anyhow::Result<Option<usize>> {
+        self.cuda_memory_mb.map(|mib| {
+            mib.checked_mul(1024 * 1024)
+                .ok_or_else(|| anyhow::anyhow!("cuda_memory_mb exceeds addressable memory"))
+        }).transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RIJKOption;
+
+    #[test]
+    fn experimental_device_is_opt_in_and_budget_is_in_mib() {
+        let legacy: RIJKOption = serde_json::from_str(r#"{"pair_screen_threshold":0.0}"#).unwrap();
+        assert_eq!(legacy, RIJKOption::default());
+        assert_eq!(legacy.cuda_device, None);
+        assert_eq!(legacy.cuda_budget_bytes().unwrap(), None);
+
+        let gpu: RIJKOption = serde_json::from_str(r#"{"cuda_device":0,"cuda_memory_mb":16}"#).unwrap();
+        assert_eq!(gpu.cuda_device, Some(0));
+        assert_eq!(gpu.cuda_batch_size, 8);
+        assert_eq!(gpu.cuda_budget_bytes().unwrap(), Some(16 * 1024 * 1024));
+        assert!(serde_json::from_str::<RIJKOption>(r#"{"cuda_device":-1}"#).is_err());
+        assert!(RIJKOption { cuda_memory_mb: Some(usize::MAX), ..gpu }.cuda_budget_bytes().is_err());
     }
 }
 

@@ -9,6 +9,8 @@
 // prelude definitions
 pub(self) mod prelude_dev;
 pub mod util;
+#[cfg(feature = "experimental-cuda-ri-k")]
+pub mod cuda_k;
 
 // pure functions
 //

@@ -5,14 +5,14 @@ extern crate chrono as time;
 extern crate hdf5_metno as hdf5;
 use std::{f64, fs::File, io::{Write,Read}};
 use std::io;
-use std::path::PathBuf;
 use crate::basis_io::ecp::ghost_effective_potential_matrix;
 use crate::external_field::num_dipole::numerical_dipole;
 use crate::geom_io::{GeomUnit, get_mass_charge};
 use num_traits::Pow;
 use pyo3::prelude::*;
 //use autocxx::prelude::*;
-use crate::ctrl_io::JobType;
+use crate::ctrl_io::{InputKeywords, JobType};
+use crate::geom_io::GeomCell;
 use crate::constants::{BOHR, AU2DEBYE};
 use crate::scf_io::{scf_without_build, SCFType, SCF};
 use tensors::{MathMatrix, MatrixFull};
@@ -26,7 +26,7 @@ use crate::initial_guess::enxc::{effective_nxc_matrix, effective_nxc_tensors};
 //use crate::grad::rhf::Gradient;
 use crate::initial_guess::sap::*;
 
-use anyhow;
+use anyhow::{self, Context};
 //use crate::isdf::error_isdf;
 use crate::dft::DFA4REST;
 use crate::post_scf_analysis::mulliken::{mulliken_pop, mulliken_spin_pop};
@@ -50,6 +50,102 @@ fn print_r12inv2_export(observables: &lib_rint::RhfVeeObservables) {
     println!("E_J(r2)            : {:.16e}", observables.ej);
     println!("E_K(r2)            : {:.16e}", observables.ek);
     println!("E(r2)              : {:.16e}", observables.total);
+}
+
+struct CudaRiKRequest {
+    device: usize,
+    batch_size: usize,
+    budget_bytes: Option<usize>,
+}
+
+enum DriverInput {
+    PureMm,
+    Electronic(InputKeywords, GeomCell, Option<CudaRiKRequest>),
+}
+
+fn cuda_ri_k_request(
+    ctrl: &InputKeywords,
+    geom: &GeomCell,
+    mpi_operator: &Option<MPIOperator>,
+) -> anyhow::Result<Option<CudaRiKRequest>> {
+    let Some(device) = ctrl.ri_jk.cuda_device else {
+        return Ok(None);
+    };
+    if let Some(op) = mpi_operator {
+        anyhow::bail!("CUDA RI-K requires one rank; this MPI run has {} ranks", op.size);
+    }
+    // A build without MPI can still be launched multiple times by mpirun.
+    #[cfg(not(feature = "mpi"))]
+    for key in ["OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_JOB_SIZE"] {
+        if let Some(size) = std::env::var(key).ok().and_then(|n| n.parse::<usize>().ok()) {
+            anyhow::ensure!(size <= 1, "CUDA RI-K requires one rank; {key}={size}");
+        }
+    }
+    anyhow::ensure!(
+        cfg!(feature = "experimental-cuda-ri-k"),
+        "CUDA RI-K was requested on device {device}, but this build lacks feature experimental-cuda-ri-k"
+    );
+    anyhow::ensure!(!ctrl.use_dm_only, "CUDA RI-K requires orbitals; disable use_dm_only");
+    anyhow::ensure!(
+        matches!(ctrl.job_type, JobType::SinglePoint),
+        "CUDA RI-K supports single-point energy jobs; got {:?}",
+        ctrl.job_type
+    );
+    anyhow::ensure!(
+        !geom.rrs_pbc
+            && !ctrl.deep_pot
+            && !ctrl.bench_eps
+            && ctrl.spin_correction_scheme.is_none()
+            && ctrl.tddft.is_none()
+            && ctrl.hessian.is_none()
+            && ctrl.quasiparticle_methods.is_none()
+            && ctrl.analdrv_tasks.is_empty()
+            && !ctrl.numerical_force
+            && !ctrl.outputs.iter().any(|output| output.eq("num_force")),
+        "CUDA RI-K supports molecular single-point energy only. Remove periodic, diagnostic, \
+         spin-correction, response, and derivative requests before enabling it."
+    );
+    Ok(Some(CudaRiKRequest {
+        device,
+        batch_size: ctrl.ri_jk.cuda_batch_size,
+        budget_bytes: ctrl.ri_jk.cuda_budget_bytes()?,
+    }))
+}
+
+fn read_driver_input(
+    path: &str,
+    mpi_operator: &Option<MPIOperator>,
+) -> anyhow::Result<DriverInput> {
+    if crate::md::is_pure_mm_run(path) {
+        let raw = std::fs::read_to_string(path)?;
+        let keys: serde_json::Value = serde_json::from_str(&raw)
+            .or_else(|_| toml::from_str(&raw))?;
+        anyhow::ensure!(
+            keys.pointer("/ctrl/ri_jk/cuda_device").map_or(true, |value| value.is_null()),
+            "CUDA RI-K is unavailable for pure_mm runs"
+        );
+        return Ok(DriverInput::PureMm);
+    }
+    let (ctrl, geom) = crate::ctrl_io::parse_ctl(path.to_owned())?;
+    let cuda_ri_k = cuda_ri_k_request(&ctrl, &geom, mpi_operator)?;
+    Ok(DriverInput::Electronic(ctrl, geom, cuda_ri_k))
+}
+
+fn check_driver_input<T>(input: anyhow::Result<T>, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<T> {
+    let rank = mpi_operator.as_ref().map_or(0, |op| op.rank);
+    // Every rank reaches this agreement before building integrals or entering
+    // any calculation collectives, even if just one rank rejected its input.
+    #[cfg(feature = "mpi")]
+    if let Some(op) = mpi_operator {
+        use mpi::collective::{CommunicatorCollectives, SystemOperation};
+        let local_failure = i32::from(input.is_err());
+        let mut any_failure = 0;
+        op.world.all_reduce_into(&local_failure, &mut any_failure, SystemOperation::max());
+        if any_failure != 0 && input.is_ok() {
+            anyhow::bail!("input preflight on rank {rank} stopped because another rank rejected its input");
+        }
+    }
+    input.with_context(|| format!("input preflight on rank {rank}"))
 }
 
 
@@ -93,14 +189,19 @@ pub fn main_driver() -> anyhow::Result<()> {
     println!("REST git commit date: {}", utilities::git_commit_date_string());
 
     let ctrl_file = utilities::parse_input().value_of("input_file").unwrap_or("ctrl.in").to_string();
-    if ! PathBuf::from(ctrl_file.clone()).is_file() {
-        panic!("Input file ({:}) does not exist", ctrl_file);
+    let (mut ctrl, mut geom, cuda_ri_k) =
+        match check_driver_input(read_driver_input(&ctrl_file, &mpi_operator), &mpi_operator)? {
+            DriverInput::PureMm => {
+                crate::md::run_pure_mm(&ctrl_file, &mpi_operator)?;
+                return Ok(());
+            }
+            DriverInput::Electronic(ctrl, geom, cuda_ri_k) => (ctrl, geom, cuda_ri_k),
+        };
+    if mpi_data.as_ref().is_some_and(|data| data.rank != 0) {
+        ctrl.print_level = 0;
     }
-    if crate::md::is_pure_mm_run(&ctrl_file) {
-        crate::md::run_pure_mm(&ctrl_file, &mpi_operator)?;
-        return Ok(());
-    }
-    let mut mol = Molecule::build(ctrl_file.clone(), mpi_data)?;
+    crate::ctrl_io::overall_parse_and_report_on_ctrl_geom(&mut ctrl, &mut geom);
+    let mut mol = Molecule::build_native(ctrl, geom, mpi_data)?;
     mol.ctrl.ctrl_file = ctrl_file;
     if mol.ctrl.print_level>0 {println!("Molecule_name: {}", &mol.geom.name)};
 
@@ -239,6 +340,15 @@ pub fn main_driver() -> anyhow::Result<()> {
         .map(|qp| qp.resume_from_checkpoint)
         .unwrap_or(false);
     let mut scf_data = scf_io::SCF::build(mol,&mpi_operator);
+    #[cfg(feature = "experimental-cuda-ri-k")]
+    if let Some(request) = cuda_ri_k {
+        scf_data.try_enable_cuda_ri_k(
+            request.device,
+            request.batch_size,
+            request.budget_bytes,
+            &mpi_operator,
+        ).context("CUDA RI-K setup on rank 0")?;
+    }
     time_mark.count("SCF");
     if resume_from_checkpoint {
         // Resume path (see `crate::fileop::gw_checkpoint`): the SCF *iterations*
@@ -281,7 +391,7 @@ pub fn main_driver() -> anyhow::Result<()> {
         );
     } else {
         // perform the SCF and post SCF evaluation for the specified xc method
-        performance_essential_calculations(&mut scf_data, &mut time_mark, &mpi_operator);
+        try_performance_essential_calculations(&mut scf_data, &mut time_mark, &mpi_operator)?;
     }
 
     let mut json_extra: HashMap<String, serde_json::Value> = HashMap::new();
@@ -765,14 +875,23 @@ pub fn output_result(scf_data: &scf_io::SCF) {
 /// Return the total energy of the specfied xc method
 /// Assume the initialization of SCF is ready
 pub fn performance_essential_calculations(scf_data: &mut SCF, time_mark: &mut utilities::TimeRecords, mpi_operator: &Option<MPIOperator>) -> f64 {
+    try_performance_essential_calculations(scf_data, time_mark, mpi_operator)
+        .expect("SCF or post-SCF energy calculation failed")
+}
 
-    let mut total_energy = 0.0;
+fn try_performance_essential_calculations(
+    scf_data: &mut SCF,
+    time_mark: &mut utilities::TimeRecords,
+    mpi_operator: &Option<MPIOperator>,
+) -> anyhow::Result<f64> {
+    let rank = mpi_operator.as_ref().map_or(0, |op| op.rank);
 
     //=================================================================
     // Now evaluate the SCF energy for the given method
     //=================================================================
     time_mark.count_start("SCF");
-    scf_without_build(scf_data, mpi_operator);
+    scf_io::try_scf_without_build(scf_data, mpi_operator)
+        .with_context(|| format!("SCF energy calculation on rank {rank}"))?;
     //println!("debug time mark SCF turn off");
     time_mark.count("SCF");
     if scf_data.mol.ctrl.max_memory_backup.is_some() {
@@ -834,7 +953,8 @@ pub fn performance_essential_calculations(scf_data: &mut SCF, time_mark: &mut ut
             dft::DFAFamily::PT2 | dft::DFAFamily::SBGE2 => {
                 //time_mark.new_item("PT2", "the PT2 evaluation");
                 time_mark.count_start("PT2");
-                ri_pt2::xdh_calculations(scf_data, mpi_operator);
+                ri_pt2::xdh_calculations(scf_data, mpi_operator)
+                    .with_context(|| format!("PT2 energy calculation on rank {rank}"))?;
                 time_mark.count("PT2");
             },
             dft::DFAFamily::RPA => {
@@ -846,7 +966,8 @@ pub fn performance_essential_calculations(scf_data: &mut SCF, time_mark: &mut ut
             dft::DFAFamily::SCSRPA => {
                 //time_mark.new_item("SCS-RPA", "the SCS-RPA evaluation");
                 time_mark.count_start("SCS-RPA");
-                ri_pt2::xdh_calculations(scf_data, mpi_operator);
+                ri_pt2::xdh_calculations(scf_data, mpi_operator)
+                    .with_context(|| format!("SCS-RPA energy calculation on rank {rank}"))?;
                 time_mark.count("SCS-RPA");
             }
             _ => {}
@@ -871,7 +992,7 @@ pub fn performance_essential_calculations(scf_data: &mut SCF, time_mark: &mut ut
 
     let total_energy = collect_total_energy(scf_data);
     scf_data.energies.insert("total_energy".to_string(), vec![total_energy]);
-    total_energy
+    Ok(total_energy)
 
 }
 
@@ -1065,6 +1186,8 @@ fn eval_force(scf_data: &mut SCF, time_mark: &mut utilities::TimeRecords, mpi_op
         if needs_full_rimatr {
             let naux_total = scf_data.mol.num_auxbas;
             if scf_data.rimatr.is_some() {
+                #[cfg(feature = "experimental-cuda-ri-k")]
+                scf_data.invalidate_cuda_ri_k_cache();
                 let (rimatr, basbas2baspar, baspar2basbas) = scf_data.rimatr.take().unwrap();
                 let full_rimatr =
                     crate::mpi_io::gather_full_rimatr(&rimatr, naux_total, mpi_operator)

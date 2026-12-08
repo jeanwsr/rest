@@ -3063,6 +3063,7 @@ impl Molecule {
             }
 
             let my_rank = mpi_op.rank;
+            let mut timing = ri_jk::decompose::RiBuildTiming::new();
 
             if my_rank == 0 {println!("debug: enter the generation of inv_aux_matr")};
             // Build the full 2c-2e metric J following the `j2c_decomp` policy, so that the
@@ -3073,9 +3074,11 @@ impl Molecule {
             // mirroring `diagonalize_hamiltonian_outside`.
             let mut j2c_full = MatrixFull::new([n_auxbas, n_auxbas], 0.0);
             if my_rank == 0 {
-                j2c_full = self.int_ij_aux_columb();
+                j2c_full = timing.measure("j2c_integrals", || self.int_ij_aux_columb());
             }
-            crate::mpi_io::mpi_broadcast_matrixfull(&mpi_op.world, &mut j2c_full, 0);
+            timing.measure("j2c_broadcast", || {
+                crate::mpi_io::mpi_broadcast_matrixfull(&mpi_op.world, &mut j2c_full, 0)
+            });
             if my_rank == 0 {println!("debug: leave the generation of inv_aux_matr")};
             let (basbas2baspar, baspar2basbas) = self.prepare_baspair_map();
             if let (Some(auxbas_distribution), Some(baspar_distribution)) = 
@@ -3091,7 +3094,7 @@ impl Molecule {
                     tensors::matrix::distributedmatrixfull::DistributedMatrixFull<f64>,
                     i32,
                     Vec<std::ops::Range<usize>>,
-                )> = {
+                )> = timing.measure("j2c_decompose", || {
                     if crate::mpi_io::j2c_distributed::use_distributed_j2c(
                         &self.ctrl.j2c_decomp,
                         n_auxbas,
@@ -3109,12 +3112,15 @@ impl Molecule {
                         aux_v = crate::mpi_io::prepare_j2c_solve_factor(&j2c_full, &self.ctrl.j2c_decomp);
                         None
                     }
-                };
+                });
                 #[cfg(not(all(feature = "mpi", feature = "scalapack")))]
-                let dist_ctx: Option<()> = {
+                timing.measure("j2c_decompose", || {
                     aux_v = crate::mpi_io::prepare_j2c_solve_factor(&j2c_full, &self.ctrl.j2c_decomp);
-                    None
-                };
+                });
+                #[cfg(feature = "scalapack")]
+                let path = if dist_ctx.is_some() { "scalapack" } else { "mpi" };
+                #[cfg(not(feature = "scalapack"))]
+                let path = "mpi";
 
                 let (baspar, sbsh, ebsh) = &baspar_distribution[my_rank];
                 // Build-time pre-screen, per rank: `baspar` is this rank's contiguous range
@@ -3132,45 +3138,45 @@ impl Molecule {
                 // with baspar.len() == 0 pass a zero-column matrix (empty participation)
                 // rather than skipping the collective pipeline, which would deadlock
                 // the ranks that DO have data.
-                #[cfg(all(feature = "mpi", feature = "scalapack"))]
-                let loc_ri3fn = if dist_ctx.is_some() {
-                    // collective path: ALL ranks enter scatter/solve/gather
-                    let tmp = if baspar.len() > 0 {
-                        self.prepare_rimatr_for_ri_v_mpi_slot(*sbsh, *ebsh)
+                let tmp = timing.measure("j3c_integrals", || {
+                    if !baspar.is_empty() {
+                        Some(self.prepare_rimatr_for_ri_v_mpi_slot(*sbsh, *ebsh))
                     } else {
-                        // empty [naux × 0] so scatter sends nothing but still participates
+                        None
+                    }
+                });
+                #[cfg(all(feature = "mpi", feature = "scalapack"))]
+                let loc_ri3fn = if let Some((u_dist, nb, col_ranges)) = &dist_ctx {
+                    // collective path: ALL ranks enter scatter/solve/gather
+                    let tmp = tmp.unwrap_or_else(|| {
                         MatrixFull::new([n_auxbas, 0], 0.0)
-                    };
-                    if let Some((u_dist, nb, col_ranges)) = &dist_ctx {
-                        let b_dist = crate::mpi_io::j2c_distributed::scatter_to_blockcyclic(
+                    });
+                    let mut x_dist = timing.measure("rhs_scatter", || {
+                        crate::mpi_io::j2c_distributed::scatter_to_blockcyclic(
                             &mpi_op.world, &mpi_op.cblacsgrid, *nb, col_ranges, &tmp,
-                        );
-                        let mut x_dist = b_dist;
+                        )
+                    });
+                    timing.measure("j2c_solve", || {
                         crate::mpi_io::j2c_distributed::distributed_triangular_solve(
                             &mpi_op.cblacsgrid, u_dist, &mut x_dist,
-                        );
-                        let x_contig = crate::mpi_io::j2c_distributed::gather_from_blockcyclic(
+                        )
+                    });
+                    timing.measure("rhs_gather", || {
+                        crate::mpi_io::j2c_distributed::gather_from_blockcyclic(
                             &mpi_op.world, &mpi_op.cblacsgrid, *nb, col_ranges, &x_dist,
-                        );
-                        x_contig.transpose()
-                    } else {
-                        unreachable!("dist_ctx is Some but inner None")
-                    }
-                } else if baspar.len() > 0 {
-                    // serial fallback (no distributed j2c): only ranks with work
-                    // participate (solve_tmp_to_ri3fn is local)
-                    let tmp = self.prepare_rimatr_for_ri_v_mpi_slot(*sbsh, *ebsh);
-                    self.solve_tmp_to_ri3fn_local(&aux_v, tmp, &local_sel)
+                        ).transpose()
+                    })
                 } else {
-                    MatrixFull::empty()
+                    timing.measure("j2c_solve", || {
+                        tmp.map(|tmp| self.solve_tmp_to_ri3fn_local(&aux_v, tmp, &local_sel))
+                            .unwrap_or_else(MatrixFull::empty)
+                    })
                 };
                 #[cfg(not(all(feature = "mpi", feature = "scalapack")))]
-                let loc_ri3fn = if baspar.len() > 0 {
-                    let tmp = self.prepare_rimatr_for_ri_v_mpi_slot(*sbsh, *ebsh);
-                    self.solve_tmp_to_ri3fn_local(&aux_v, tmp, &local_sel)
-                } else {
-                    MatrixFull::empty()
-                };
+                let loc_ri3fn = timing.measure("j2c_solve", || {
+                    tmp.map(|tmp| self.solve_tmp_to_ri3fn_local(&aux_v, tmp, &local_sel))
+                        .unwrap_or_else(MatrixFull::empty)
+                });
 
                 ////println!("debug mpi 0 of rank {}", my_rank);
                 //if my_rank == 0 {println!("debug: enter the mpi communication of ri_v matrix")};
@@ -3184,10 +3190,11 @@ impl Molecule {
                 //});
 
                 if my_rank == 0 {println!("debug: enter the mpi communication of ri_v matrix in v03")};
-                mpi_isend_irecv_wrt_distribution_v03(&mpi_op.world, &mut ri3fn, &loc_ri3fn.data_ref().unwrap(), auxbas_distribution, baspar_distribution, loc_ri3fn.size()[0]);
+                timing.measure("redistribute", || {
+                    mpi_isend_irecv_wrt_distribution_v03(&mpi_op.world, &mut ri3fn, &loc_ri3fn.data_ref().unwrap(), auxbas_distribution, baspar_distribution, loc_ri3fn.size()[0]);
+                });
                 if my_rank == 0 {println!("debug: leave the mpi communication of ri_v matrix in v03")};
-
-
+                timing.report(path, omega, Some(my_rank), n_basis, n_auxbas);
 
                 (ri3fn, basbas2baspar, baspar2basbas)
             } else {
