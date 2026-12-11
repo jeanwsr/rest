@@ -6,6 +6,9 @@ pub mod uks;
 pub mod rhf;
 pub mod traits;
 
+#[cfg(feature = "experimental-cuda-ri-k")]
+mod xc_rows_cuda;
+
 #[cfg(test)]
 mod grad_pair_row_space_tests;
 

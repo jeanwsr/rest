@@ -44,6 +44,10 @@ extern "C" __global__ void tile_coeff(const double *coeff, double *batch,
 // NVRTC's safe wrapper returns PTX, whose version may exceed an older driver's
 // supported PTX ISA. Compile native SASS for this device instead.
 fn native_cubin(major: i32, minor: i32) -> Result<Ptx> {
+    compile_native_cuda(UNPACK, major, minor)
+}
+
+pub(crate) fn compile_native_cuda(code: &str, major: i32, minor: i32) -> Result<Ptx> {
     struct Program {
         raw: nvrtc_sys::nvrtcProgram,
         _source: CString,
@@ -55,7 +59,7 @@ fn native_cubin(major: i32, minor: i32) -> Result<Ptx> {
         }
     }
 
-    let source = CString::new(UNPACK)?;
+    let source = CString::new(code)?;
     let raw = nvrtc_result::create_program(&source, None)?;
     let prog = Program { raw, _source: source };
     let arch = format!("--gpu-architecture=sm_{}{}", major, minor);
