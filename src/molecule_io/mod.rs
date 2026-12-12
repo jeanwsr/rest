@@ -3046,7 +3046,17 @@ impl Molecule {
         // for safety, we apply 1.5 factor to limit the memory usage
         let estimated_mem = 1.5 * n_baspar as f64 * n_auxbas as f64 * 8.0 / (1024.0 * 1024.0); // in MB
         let avail_mem = self.ctrl.max_memory.map(|m| m - crate::utilities::memory_batch::detect_used_memory_mb("proc"));
-        utilities::memory_batch::handle_memory_exceed(estimated_mem, avail_mem, self.ctrl.abort_on_mem_exceed);
+        #[cfg(feature = "mpi")]
+        let cuda_mpi = self.ctrl.ri_jk.cuda_mpi && self.ctrl.ri_jk.cuda_device.is_some()
+            && mpi_operator.as_ref().map_or(false, |op| op.size > 1);
+        #[cfg(not(feature = "mpi"))]
+        let cuda_mpi = false;
+        if cuda_mpi {
+            #[cfg(feature = "mpi")]
+            crate::utilities::ri_host_preflight::check_distributed(self, mpi_operator.as_ref().unwrap());
+        } else {
+            utilities::memory_batch::handle_memory_exceed(estimated_mem, avail_mem, self.ctrl.abort_on_mem_exceed);
+        }
 
         #[cfg(feature = "mpi")]
         if let (Some(mpi_op), Some(loc_mpi_data)) = (&mpi_operator, &self.mpi_data) {

@@ -376,7 +376,20 @@ impl SCF {
     /// The memory consumption for RI integrals is estimated as (nao, nao, naux) * 8 bytes.
     /// This estimation is twice larger than the actual memory consumption, to be conservative.
     pub fn update_jk_algorithms(&mut self) {
+        self.update_jk_algorithms_with_mpi(&None);
+    }
+
+    fn update_jk_algorithms_with_mpi(&mut self, mpi_operator: &Option<MPIOperator>) {
         let mol = &self.mol;
+        #[cfg(feature = "mpi")]
+        let cuda_mpi = mol.ctrl.ri_jk.cuda_mpi && mol.ctrl.ri_jk.cuda_device.is_some()
+            && mpi_operator.as_ref().map_or(false, |op| op.size > 1);
+        #[cfg(not(feature = "mpi"))]
+        let cuda_mpi = false;
+        #[cfg(feature = "mpi")]
+        if cuda_mpi {
+            crate::utilities::ri_host_preflight::check_distributed(mol, mpi_operator.as_ref().unwrap());
+        }
 
         // check algorithms of J/K
         let algorithm_jk = mol.ctrl.algorithm_jk;
@@ -407,7 +420,7 @@ impl SCF {
             let mem_avail_mb = mol.ctrl.max_memory.map(|max_memory| {
                 max_memory - detect_used_memory_mb("proc")
             }).unwrap_or_else(detect_available_memory_mb);
-            let algorithm_jk = if mem_avail_mb  < mem_cderi_mb {
+            let algorithm_jk = if !cuda_mpi && mem_avail_mb < mem_cderi_mb {
                 info!("Memory available for 1.5 times of RI integrals ({:.2} MB) is less than required ({:.2} MB).", mem_avail_mb, mem_cderi_mb);
                 info!("Switch to direct RI-J/K algorithms.");
                 if algorithm_jk == AlgorithmJK::RI {
@@ -420,7 +433,9 @@ impl SCF {
                     algorithm_jk
                 }
             } else {
-                info!("Memory available for 1.5 times of RI integrals ({:.2} MB) is more than required ({:.2} MB).", mem_avail_mb, mem_cderi_mb);
+                if !cuda_mpi {
+                    info!("Memory available for 1.5 times of RI integrals ({:.2} MB) is more than required ({:.2} MB).", mem_avail_mb, mem_cderi_mb);
+                }
                 info!("Using standard incore RI-J/K algorithms.");
                 if algorithm_jk == AlgorithmJK::RI {
                     AlgorithmJK::RIIncore
@@ -2276,7 +2291,7 @@ impl SCF {
             self.generate_vj_ri_direct(None)
         } else {
             match self.algorithm_jk {
-                AlgorithmJK::RIIncore | AlgorithmJK::Separated(AlgorithmJ::RIIncore, _) => if self.mol.ctrl.incremental_fock { incremental::cached_vj(self, mpi_operator) } else { self.generate_vj_with_ri_v_sync(1.0, mpi_operator) },
+                AlgorithmJK::RIIncore | AlgorithmJK::Separated(AlgorithmJ::RIIncore, _) => if self.mol.ctrl.incremental_fock { incremental::cached_vj(self, mpi_operator) } else { self.try_generate_vj_with_ri_v_sync(1.0, mpi_operator)? },
                 AlgorithmJK::RIDirect | AlgorithmJK::Separated(AlgorithmJ::RIDirect, _) => self.generate_vj_ri_direct(None),
                 AlgorithmJK::Separated(AlgorithmJ::RISchwartz, _) => self.generate_vj_ri_schwartz(),
                 _ => unreachable!("Other cases of algorithm_jk ({:?}) should have been ruled out. If this happens, it is a bug.", self.algorithm_jk),
@@ -2542,7 +2557,7 @@ impl SCF {
             self.generate_vj_ri_direct(None)
         } else {
             match self.algorithm_jk {
-            AlgorithmJK::RIIncore | AlgorithmJK::Separated(AlgorithmJ::RIIncore, _) => if self.mol.ctrl.incremental_fock { incremental::cached_vj(self, mpi_operator) } else { self.generate_vj_with_ri_v_sync(1.0, mpi_operator) },
+            AlgorithmJK::RIIncore | AlgorithmJK::Separated(AlgorithmJ::RIIncore, _) => if self.mol.ctrl.incremental_fock { incremental::cached_vj(self, mpi_operator) } else { self.try_generate_vj_with_ri_v_sync(1.0, mpi_operator)? },
             AlgorithmJK::RIDirect | AlgorithmJK::Separated(AlgorithmJ::RIDirect, _) => self.generate_vj_ri_direct(None),
             AlgorithmJK::Separated(AlgorithmJ::RISchwartz, _) => self.generate_vj_ri_schwartz(),
             _ => unreachable!("Other cases of algorithm_jk ({:?}) should have been ruled out. If this happens, it is a bug.", self.algorithm_jk),
@@ -3078,7 +3093,7 @@ impl SCF {
     pub fn generate_hf_hamiltonian(&mut self, mpi_operator: &Option<MPIOperator>) { self.try_generate_hf_hamiltonian(mpi_operator).expect("Fock build failed"); }
     pub fn try_generate_hf_hamiltonian(&mut self, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<()> {
         #[cfg(feature = "experimental-cuda-ri-k")]
-        if self.cuda_ri_k_enabled() { self.validate_cuda_ri_k(mpi_operator)?; }
+        if self.cuda_ri_k_enabled() { self.validate_cuda_for_collective(mpi_operator)?; }
         let num_basis = self.mol.num_basis;
         let num_state = self.mol.num_state;
         let spin_channel = self.mol.spin_channel;
@@ -3316,7 +3331,7 @@ impl SCF {
     pub fn evaluate_exact_exchange_ri_v(&self, mpi_operator: &Option<MPIOperator>) -> f64 { self.try_evaluate_exact_exchange_ri_v(mpi_operator).expect("exact exchange build failed") }
     pub fn try_evaluate_exact_exchange_ri_v(&self, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<f64> {
         #[cfg(feature = "experimental-cuda-ri-k")]
-        if self.cuda_ri_k_enabled() { self.validate_cuda_ri_k(mpi_operator)?; }
+        if self.cuda_ri_k_enabled() { self.validate_cuda_for_collective(mpi_operator)?; }
         let mut x_energy = 0.0;
         let use_dm_only = self.mol.ctrl.use_dm_only;
         //let mut vk = self.generate_vk_with_ri_v(1.0, use_dm_only);
@@ -3533,6 +3548,14 @@ impl SCF {
         } else {
             self.mol.ctrl.ri_jk.pair_screen_threshold
         }
+    }
+
+    pub fn try_generate_vj_with_ri_v_sync(&mut self, scaling_factor: f64, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<Vec<MatrixUpper<f64>>> {
+        #[cfg(feature = "experimental-cuda-ri-k")]
+        if self.mol.ctrl.ri_jk.cuda_mpi && self.cuda_ri_k_enabled() {
+            return self.try_cuda_ri_j(scaling_factor, mpi_operator);
+        }
+        Ok(self.generate_vj_with_ri_v_sync(scaling_factor, mpi_operator))
     }
 
     pub fn generate_vj_with_ri_v_sync(&mut self, scaling_factor: f64, mpi_operator: &Option<MPIOperator>) -> Vec<MatrixUpper<f64>> {
@@ -5029,6 +5052,12 @@ pub fn vj_upper_with_rimatr_sync_v02(
                 }
             }
 
+        }
+    }
+
+    if scaling_factor != 1.0 {
+        for matrix in vj.iter_mut().take(spin_channel) {
+            matrix.data.par_iter_mut().for_each(|value| *value *= scaling_factor);
         }
     }
 
@@ -6801,7 +6830,7 @@ pub fn initialize_scf(scf_data: &mut SCF, mpi_operator: &Option<MPIOperator>) {
     update_basis_from_hdf5chk(scf_data);
 
     // update the RI-JK algorithms if not clearly specified
-    scf_data.update_jk_algorithms();
+    scf_data.update_jk_algorithms_with_mpi(mpi_operator);
 
     let mut time_mark = utilities::TimeRecords::new();
     time_mark.new_item("Overall", "SCF Preparation");

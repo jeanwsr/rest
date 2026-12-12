@@ -1,18 +1,18 @@
-//! Experimental single-device FP64 packed RI-K primitive.
+//! Experimental single-device FP64 packed RI-J/K contraction.
 //!
 //! `rimatr` is column-major `[n_pair, n_aux]`, with upper-triangle AO pairs
 //! in the order `(00, 01, 11, 02, ...)`. The packed input remains resident.
-//! The bounded device scratch expands at most `batch` columns at a time.
-//! This module is not yet connected to SCF dispatch.
+//! The bounded exchange scratch expands at most `batch` columns at a time.
 
 use anyhow::{bail, ensure, Context, Result};
-use cudarc::cublas::{sys, CudaBlas, Gemm, GemmConfig, StridedBatchedConfig};
+use cudarc::cublas::{sys, CudaBlas, Gemm, GemmConfig, Gemv, GemvConfig, StridedBatchedConfig};
 use cudarc::driver::{
     result::event, sys::CUevent_flags::CU_EVENT_DEFAULT, CudaContext, CudaEvent, CudaFunction, CudaSlice,
     CudaStream, DevicePtr, DevicePtrMut, LaunchConfig,
     PushKernelArg,
 };
 use cudarc::nvrtc::{result as nvrtc_result, sys as nvrtc_sys, Ptx};
+use rest_tensors::MatrixFull;
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 use std::time::Instant;
@@ -86,6 +86,7 @@ pub struct CudaRiK {
     weighted_batch: CudaSlice<f64>,
     products: CudaSlice<f64>,
     k: CudaSlice<f64>,
+    j: Option<CudaRiJBuffers>,
     // The handle is destroyed before its workspace (fields drop in declaration order).
     _blas_workspace: CudaSlice<u8>,
     device_bytes: usize,
@@ -94,6 +95,24 @@ pub struct CudaRiK {
     naux: usize,
     nocc: usize,
     batch: usize,
+}
+
+struct CudaRiJBuffers {
+    ri_version: u64,
+    // First holds weighted D, then holds J after RI^T D completes.
+    pair: CudaSlice<f64>,
+    auxiliary: CudaSlice<f64>,
+}
+
+/// Coulomb timings and transfer volume for one packed density and J matrix.
+#[derive(Clone, Copy, Debug)]
+pub struct CudaRiJTiming {
+    pub h2d_ms: f32,
+    pub compute_ms: f32,
+    pub d2h_ms: f32,
+    pub host_wall_ms: f64,
+    pub h2d_bytes: usize,
+    pub d2h_bytes: usize,
 }
 
 /// Per-call timings in milliseconds, measured after the one-time RI upload.
@@ -115,13 +134,20 @@ pub struct CudaRiKTiming {
     pub d2h_bytes: usize,
 }
 
-fn device_bytes(sizes: [usize; 6]) -> Result<usize> {
+fn device_bytes(sizes: impl IntoIterator<Item = usize>) -> Result<usize> {
     sizes.into_iter().try_fold(BLAS_WORKSPACE_BYTES, |total, elements| {
         let bytes = elements.checked_mul(std::mem::size_of::<f64>())
             .filter(|&bytes| bytes <= isize::MAX as usize)
             .context("RI-K allocation size overflow")?;
         total.checked_add(bytes).context("RI-K total allocation size overflow")
     })
+}
+
+fn packed_pair_count(nao: usize) -> Result<usize> {
+    nao.checked_add(1)
+        .and_then(|next| nao.checked_mul(next))
+        .map(|size| size / 2)
+        .context("AO pair count overflow")
 }
 
 fn check_budget(device: usize, batch: usize, required: usize, configured: Option<usize>, free: Option<usize>) -> Result<()> {
@@ -148,18 +174,33 @@ impl CudaRiK {
     ) -> Result<Self> {
         // cudarc's dynamic loader can panic when a CUDA library is absent.
         // Translate that specific loading path into a regular device error.
-        std::panic::catch_unwind(|| Self::try_new(device, nao, naux, nocc, batch, packed, budget_bytes))
+        std::panic::catch_unwind(|| Self::try_new(device, nao, naux, nocc, batch, packed, budget_bytes, None))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("CUDA library loading or device initialization failed")))
+    }
+
+    /// Upload one version of an existing contiguous packed RI tensor for both J and K.
+    /// The instance is tied to this version. The caller creates a new instance
+    /// when the RI data change. Auxiliary columns may be rank-local.
+    pub fn new_shared_with_budget(
+        device: usize, nao: usize, nocc: usize, batch: usize, ri: &MatrixFull<f64>,
+        ri_version: u64, budget_bytes: Option<usize>,
+    ) -> Result<Self> {
+        let npair = packed_pair_count(nao)?;
+        ensure!(ri.size[0] == npair, "packed RI row count must be {npair}, got {}", ri.size[0]);
+        ensure!(ri.indicing == [1, npair], "packed RI must be contiguous and column-major");
+        std::panic::catch_unwind(|| {
+            Self::try_new(device, nao, ri.size[1], nocc, batch, &ri.data, budget_bytes, Some(ri_version))
+        })
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("CUDA library loading or device initialization failed")))
     }
 
     fn try_new(
         device: usize, nao: usize, naux: usize, nocc: usize, batch: usize, packed: &[f64],
-        budget_bytes: Option<usize>,
+        budget_bytes: Option<usize>, shared_ri_version: Option<u64>,
     ) -> Result<Self> {
         ensure!(nao > 0 && naux > 0 && nocc > 0 && batch > 0, "RI-K dimensions and batch must be positive");
         let _ = i32::try_from(device).context("CUDA device ordinal exceeds driver limit")?;
-        let pair = nao.checked_add(1).and_then(|x| nao.checked_mul(x)).map(|x| x / 2)
-            .context("AO pair count overflow")?;
+        let pair = packed_pair_count(nao)?;
         let ri_size = pair.checked_mul(naux).context("RI size overflow")?;
         ensure!(packed.len() == ri_size, "packed RI size mismatch: expected {ri_size}, got {}", packed.len());
         let batch = batch.min(naux);
@@ -167,7 +208,9 @@ impl CudaRiK {
         let expanded = full.checked_mul(batch).context("RI batch size overflow")?;
         let coeff = nao.checked_mul(nocc).context("coefficient size overflow")?;
         let products = coeff.checked_mul(batch).context("product size overflow")?;
-        let device_bytes = device_bytes([ri_size, expanded, coeff, products, products, full])?;
+        let j_sizes = shared_ri_version.map(|_| [pair, naux]).into_iter().flatten();
+        let device_bytes = device_bytes([ri_size, expanded, coeff, products, products, full]
+            .into_iter().chain(j_sizes))?;
         check_budget(device, batch, device_bytes, budget_bytes, None)?;
         ensure!(u32::try_from(expanded).is_ok(), "RI batch exceeds CUDA launch limit");
         ensure!(u32::try_from(products).is_ok(), "coefficient batch exceeds CUDA launch limit");
@@ -177,6 +220,10 @@ impl CudaRiK {
         let _ = i32::try_from(batch).context("batch exceeds cuBLAS limit")?;
         let _ = i64::try_from(full).context("RI stride exceeds cuBLAS limit")?;
         let _ = i64::try_from(coeff).context("product stride exceeds cuBLAS limit")?;
+        if shared_ri_version.is_some() {
+            let _ = i32::try_from(pair).context("AO pair count exceeds cuBLAS GEMV limit")?;
+            let _ = i32::try_from(naux).context("auxiliary count exceeds cuBLAS GEMV limit")?;
+        }
 
         let context = CudaContext::new(device).with_context(|| format!("CUDA device {device}"))?;
         let stream = context.default_stream();
@@ -208,6 +255,13 @@ impl CudaRiK {
         // until the asynchronous upload has completed.
         stream.synchronize().context("waiting for the packed RI upload")?;
         let ri_upload_wall_ms = upload_start.elapsed().as_secs_f64() * 1000.0;
+        let j = shared_ri_version.map(|ri_version| -> Result<CudaRiJBuffers> {
+            Ok(CudaRiJBuffers {
+                ri_version,
+                pair: unsafe { stream.alloc(pair) }.with_context(|| allocation_error("J AO-pair buffer"))?,
+                auxiliary: unsafe { stream.alloc(naux) }.with_context(|| allocation_error("J auxiliary buffer"))?,
+            })
+        }).transpose()?;
         Ok(Self {
             ri,
             full_batch: stream.alloc_zeros(expanded).with_context(|| allocation_error("expanded RI batch"))?,
@@ -215,6 +269,7 @@ impl CudaRiK {
             weighted_batch: stream.alloc_zeros(products).with_context(|| allocation_error("tiled coefficients"))?,
             products: stream.alloc_zeros(products).with_context(|| allocation_error("RI products"))?,
             k: stream.alloc_zeros(full).with_context(|| allocation_error("K output"))?,
+            j,
             _blas_workspace: blas_workspace, device_bytes, ri_upload_wall_ms,
             stream, blas, unpack, tile, nao, naux, nocc, batch,
         })
@@ -228,8 +283,96 @@ impl CudaRiK {
         self.ri.len() * std::mem::size_of::<f64>()
     }
 
+    /// Number of uploads of the persistent RI data during this instance's lifetime.
+    pub fn ri_upload_count(&self) -> usize {
+        // Construction completes exactly one transfer of `ri`; contractions
+        // take no host RI argument and operate on this allocation.
+        1
+    }
+
+    pub fn ri_version(&self) -> Option<u64> {
+        self.j.as_ref().map(|j| j.ri_version)
+    }
+
     pub fn ri_upload_wall_ms(&self) -> f64 {
         self.ri_upload_wall_ms
+    }
+
+    /// Evaluate `scaling * J` from REST's column-major symmetric AO density.
+    /// The result uses upper-triangle AO pair order.
+    pub fn evaluate_j(&mut self, density: &MatrixFull<f64>, scaling: f64) -> Result<Vec<f64>> {
+        self.evaluate_j_inner(density, scaling, false).map(|(values, _)| values)
+    }
+
+    pub fn evaluate_j_profiled(
+        &mut self, density: &MatrixFull<f64>, scaling: f64,
+    ) -> Result<(Vec<f64>, CudaRiJTiming)> {
+        let (values, timing) = self.evaluate_j_inner(density, scaling, true)?;
+        Ok((values, timing.expect("requested RI-J timing")))
+    }
+
+    fn evaluate_j_inner(
+        &mut self, density: &MatrixFull<f64>, scaling: f64, profile: bool,
+    ) -> Result<(Vec<f64>, Option<CudaRiJTiming>)> {
+        let host_start = profile.then(Instant::now);
+        let j = self.j.as_mut().context("CUDA RI-J requires shared RI-J/K construction")?;
+        let n = self.nao;
+        ensure!(density.size == [n, n] && density.indicing == [1, n]
+            && density.data.len() == n * n, "RI-J density must be a contiguous {n} by {n} matrix");
+        ensure!(scaling.is_finite(), "RI-J scaling must be finite");
+        let mut weighted = Vec::with_capacity(j.pair.len());
+        for col in 0..n {
+            for row in 0..=col {
+                let value = density.data[col * n + row];
+                weighted.push(if row == col { value } else { 2.0 * value });
+            }
+        }
+        ensure!(weighted.iter().all(|value| value.is_finite()), "weighted RI-J density must be finite");
+
+        let mark = || -> Result<Option<CudaEvent>> {
+            profile.then(|| self.stream.record_event(Some(CU_EVENT_DEFAULT))).transpose()
+                .context("recording a CUDA RI-J timing event")
+        };
+        let upload_start = mark()?;
+        self.stream.memcpy_htod(&weighted, &mut j.pair).context("uploading weighted RI-J density")?;
+        let upload_end = mark();
+        self.stream.synchronize().context("waiting for weighted RI-J density upload")?;
+        let upload_end = upload_end?;
+        let compute_start = mark()?;
+        let npair = j.pair.len() as i32;
+        let naux = self.naux as i32;
+        let contraction = GemvConfig {
+            trans: sys::cublasOperation_t::CUBLAS_OP_T,
+            m: npair, n: naux, alpha: 1.0, lda: npair, incx: 1, beta: 0.0, incy: 1,
+        };
+        let projection = GemvConfig {
+            trans: sys::cublasOperation_t::CUBLAS_OP_N, alpha: scaling, ..contraction
+        };
+        // RI has shape [npair,naux]. Both operations use one stream. The
+        // projection overwrites the pair vector once `RI^T D` has consumed it.
+        unsafe {
+            self.blas.gemv(contraction, &self.ri, &j.pair, &mut j.auxiliary)
+                .context("computing the CUDA RI-J auxiliary contraction")?;
+            self.blas.gemv(projection, &self.ri, &j.auxiliary, &mut j.pair)
+                .context("computing the CUDA RI-J projection")?;
+        }
+        let compute_end = mark()?;
+        let values = self.stream.clone_dtoh(&j.pair).context("downloading the packed RI-J matrix")?;
+        let download_end = mark();
+        self.stream.synchronize().context("waiting for the packed RI-J matrix")?;
+        let download_end = download_end?;
+        let timing = match (host_start, upload_start, upload_end, compute_start, compute_end, download_end) {
+            (Some(host), Some(h0), Some(h1), Some(c0), Some(c1), Some(d1)) => Some(CudaRiJTiming {
+                host_wall_ms: host.elapsed().as_secs_f64() * 1000.0,
+                h2d_ms: unsafe { event::elapsed(h0.cu_event(), h1.cu_event())? },
+                compute_ms: unsafe { event::elapsed(c0.cu_event(), c1.cu_event())? },
+                d2h_ms: unsafe { event::elapsed(c1.cu_event(), d1.cu_event())? },
+                h2d_bytes: weighted.len() * std::mem::size_of::<f64>(),
+                d2h_bytes: values.len() * std::mem::size_of::<f64>(),
+            }),
+            _ => None,
+        };
+        Ok((values, timing))
     }
 
     /// `coeff` is column-major `[nao,nocc]`. `occ` is nonnegative; weighting

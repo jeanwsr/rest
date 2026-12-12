@@ -246,6 +246,12 @@ pair_screen_threshold = 0.0
 
 开发者可在有 CUDA 设备的节点运行 `REST_TEST_CUDA=1 cargo test -p rest --features experimental-cuda-ri-k --test test_ri_k_packed_reference --test test_cuda_ri_k_molecule`。水二聚体的 CLI 对照还需要一个关闭 CUDA feature 的 REST 可执行文件。运行 `python3 tests/verify_cuda_ri_k_cli.py --help` 查看参数。
 
+### MPI CUDA RI-J/K（实验功能）
+
+使用带 MPI 和 `experimental-cuda-ri-k` 的构建，关闭 ScaLAPACK。首批支持两个 MPI rank。 每个 rank 通过 `CUDA_VISIBLE_DEVICES` 只看见一张独立物理 GPU，并在原有 `[ctrl.ri_jk]` 表设置 `cuda_device = 0` 和 `cuda_mpi = true`。所有 rank 使用相同分子和计算选项，应用会核对设备 UUID。
+
+使用闭壳层、整数占据和完整 AO 对的 in-core RI-V 处理分子单点。每个 rank 将自己的辅助列上传一次，在 CUDA 上共享给 J 和 K，经 MPI 求和组装矩阵。主机生成 RI-AO 和初猜。当 `cuda_mpi` 关闭时，单卡 CUDA 只加速 K，J 沿用原输入。
+
 ## 自洽场计算相关关键词（Keyword）
 - `max_scf_cycle`: 取值i32。自洽场运算的最大迭代循环数。缺省为100
 - `noiter`: 取值布尔类型。是否跳过自洽场运算。缺省为false
