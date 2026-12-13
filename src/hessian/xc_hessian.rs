@@ -485,7 +485,9 @@ pub fn vxc_deriv2_streaming(scf: &SCF, xc_type: XCType) -> Vec<MatrixFull<f64>> 
                                     aow_d1[[mu, g]] = ao_d[0][[mu, g]] * wv_d1[g];
                                 }}
                                 for d2 in 0..3 {
-                                    add_block(vmat_ia, d1, d2, &aow_d1, &ao_d[1 + d2]);
+                                    // The second atom restricts the AO rows during density
+                                    // contraction, so its derivative must be on the left.
+                                    add_block(vmat_ia, d1, d2, &ao_d[1 + d2], &aow_d1);
                                 }
                             }
                         });
