@@ -9,6 +9,7 @@ pub fn dump_json(scf_data: &SCF, extra: &std::collections::HashMap<String, serde
 
     result["scf_energy"] = json!(scf_data.scf_energy);
     result["nuc_energy"] = json!(scf_data.nuc_energy);
+    result["scf_converged"] = json!(scf_data.scf_converged);
 
     result["total_energy"] = json!(scf_data.energies.get("total_energy")
         .map(|v| v[0])
