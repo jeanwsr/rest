@@ -3967,14 +3967,11 @@ impl Grids {
                         // visited in global AO order, so the gathered rows stay ordered.
                         for &r in &locality::screen_rows_by_value(&tab, nbatch, cutoff) {
                             ao_indices.push(start + r);
-                            for g in 0..nbatch {
-                                ao_vals.push(tab[[r, g]]);
-                            }
+                            // Each column is a grid point. Preserve the row-major staging order.
+                            ao_vals.extend(tab.iter_columns_full().map(|col| col[r]));
                             if let Some(dev) = &tab_dev {
                                 for x in 0usize..3usize {
-                                    for g in 0..nbatch {
-                                        aop_vals[x].push(dev[x][[r, g]]);
-                                    }
+                                    aop_vals[x].extend(dev[x].iter_columns_full().map(|col| col[r]));
                                 }
                             }
                         }

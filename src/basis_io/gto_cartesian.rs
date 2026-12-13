@@ -1222,10 +1222,10 @@ pub fn cartesian_gto_batch_v04_accum(
         let exp_part = scale * libm::exp(-a * rdot);
         let base = g * num_bas;
         for (ic, bas_i) in basinfo.iter_columns_full().enumerate() {
-            let fang = rr
-                .iter()
-                .zip(&bas_i[0..3])
-                .fold(1.0, |fang, (rr, lx)| fang * opowf(*rr, *lx));
+            let mut fang = 1.0;
+            for axis in 0..3 {
+                fang *= opowf(rr[axis], bas_i[axis]);
+            }
             unsafe {
                 *out_data.get_unchecked_mut(base + ic) += bas_i.get_unchecked(3) * fang * exp_part;
             }
