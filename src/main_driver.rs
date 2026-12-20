@@ -68,11 +68,22 @@ fn cuda_ri_k_request(
     geom: &GeomCell,
     mpi_operator: &Option<MPIOperator>,
 ) -> anyhow::Result<Option<CudaRiKRequest>> {
+    let rank_count = mpi_operator.as_ref().map_or(1, |op| op.size);
     let Some(device) = ctrl.ri_jk.cuda_device else {
+        anyhow::ensure!(!ctrl.ri_jk.cuda_mpi, "cuda_mpi requires cuda_device = 0");
         return Ok(None);
     };
-    if let Some(op) = mpi_operator {
-        anyhow::bail!("CUDA RI-K requires one rank; this MPI run has {} ranks", op.size);
+    if ctrl.ri_jk.cuda_mpi {
+        anyhow::ensure!(
+            cfg!(feature = "mpi") && rank_count == 2 && device == 0,
+            "CUDA MPI RI-J/K requires two MPI ranks with cuda_device = 0"
+        );
+        anyhow::ensure!(!cfg!(feature = "scalapack"), "CUDA MPI RI-J/K requires a build without ScaLAPACK");
+    } else {
+        anyhow::ensure!(
+            rank_count == 1,
+            "CUDA RI-K requires one rank; this MPI run has {rank_count} ranks. Enable cuda_mpi for MPI RI-J/K."
+        );
     }
     // A build without MPI can still be launched multiple times by mpirun.
     #[cfg(not(feature = "mpi"))]
@@ -131,23 +142,83 @@ fn read_driver_input(
     Ok(DriverInput::Electronic(ctrl, geom, cuda_ri_k))
 }
 
-fn check_driver_input<T>(input: anyhow::Result<T>, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<T> {
+fn check_driver_input(path: &str, mpi_operator: &Option<MPIOperator>) -> anyhow::Result<DriverInput> {
+    let read = || read_driver_input(path, mpi_operator);
+    let input = if mpi_operator.is_some() {
+        // Input parsing is rank-local. Convert an unwind into a failed input
+        // before any rank enters the agreement collective.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("a panic occurred while parsing input {path}")))
+    } else {
+        read()
+    };
     let rank = mpi_operator.as_ref().map_or(0, |op| op.rank);
     // Every rank reaches this agreement before building integrals or entering
     // any calculation collectives, even if just one rank rejected its input.
     #[cfg(feature = "mpi")]
     if let Some(op) = mpi_operator {
         use mpi::collective::{CommunicatorCollectives, SystemOperation};
-        let local_failure = i32::from(input.is_err());
-        let mut any_failure = 0;
-        op.world.all_reduce_into(&local_failure, &mut any_failure, SystemOperation::max());
-        if any_failure != 0 && input.is_ok() {
-            anyhow::bail!("input preflight on rank {rank} stopped because another rank rejected its input");
+        // Collectively choose whether to compare the complete control and molecular
+        // inputs. A mismatched CUDA mode must not let ranks enter different paths.
+        let mut flags = [i32::from(input.is_err()), 0];
+        if let Ok(DriverInput::Electronic(_, _, request)) = &input {
+            flags[1] = i32::from(request.is_some());
+        }
+        let mut global = [0; 2];
+        op.world.all_reduce_into(&flags[..], &mut global[..], SystemOperation::sum());
+        if global[0] != 0 {
+            if input.is_ok() {
+                anyhow::bail!("input preflight on rank {rank} stopped because another rank rejected its input");
+            }
+        } else if global[1] != 0 {
+            use mpi::topology::Communicator;
+            use mpi::collective::Root;
+            let local = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<Vec<u8>> {
+              Ok(match input.as_ref().unwrap() {
+                DriverInput::Electronic(ctrl, geom, _) => serde_json::to_vec(&serde_json::json!({
+                    "ctrl": ctrl,
+                    "elem": geom.elem, "unit": geom.unit,
+                    "position": geom.position.data, "lattice": geom.lattice.data,
+                    "ghost_bs_elem": geom.ghost_bs_elem, "ghost_bs_pos": geom.ghost_bs_pos.data,
+                    "ghost_pc_chrg": geom.ghost_pc_chrg, "ghost_pc_pos": geom.ghost_pc_pos.data,
+                    "ghost_ep_path": geom.ghost_ep_path, "ghost_ep_pos": geom.ghost_ep_pos.data,
+                    "dipole": geom.ext_field.dipole, "rrs_pbc": geom.rrs_pbc,
+                    "test_molecular_jk": std::env::var_os("REST_TEST_MOLECULAR_JK").is_some(),
+                }))?,
+                DriverInput::PureMm => Vec::new(),
+              })
+            })).unwrap_or_else(|_| Err(anyhow::anyhow!("serializing input panicked")));
+            let mut local_error = 0_i32;
+            op.world.all_reduce_into(&i32::from(local.is_err()), &mut local_error, SystemOperation::max());
+            anyhow::ensure!(local_error == 0, "input preflight: a rank failed to serialize its parameters");
+            let local = local.unwrap();
+            // Broadcast actual bytes, avoiding hash collisions and variable-size
+            // all-gather. The second reduction makes the error uniform.
+            let root = op.world.process_at_rank(0);
+            let mut len = if rank == 0 { local.len() as u64 } else { 0 };
+            root.broadcast_into(&mut len);
+            let reference_result = (|| -> anyhow::Result<Vec<u8>> {
+                let size = usize::try_from(len)?;
+                let mut data = Vec::new();
+                data.try_reserve_exact(size)?;
+                if rank == 0 { data.extend_from_slice(&local); } else { data.resize(size, 0); }
+                Ok(data)
+            })();
+            let mut alloc_error = 0_i32;
+            op.world.all_reduce_into(&i32::from(reference_result.is_err()), &mut alloc_error, SystemOperation::max());
+            anyhow::ensure!(alloc_error == 0, "input preflight: a rank could not allocate parameter comparison buffer");
+            let mut reference = reference_result.unwrap();
+            for chunk in reference.chunks_mut(i32::MAX as usize) {
+                root.broadcast_into(chunk);
+            }
+            let mut mismatch = 0_i32;
+            op.world.all_reduce_into(&i32::from(local != reference), &mut mismatch, SystemOperation::max());
+            anyhow::ensure!(mismatch == 0,
+                "input preflight on rank {rank}: CUDA calculation parameters and geometry must agree across ranks");
         }
     }
     input.with_context(|| format!("input preflight on rank {rank}"))
 }
-
 
 pub fn main_driver() -> anyhow::Result<()> {
 
@@ -190,7 +261,7 @@ pub fn main_driver() -> anyhow::Result<()> {
 
     let ctrl_file = utilities::parse_input().value_of("input_file").unwrap_or("ctrl.in").to_string();
     let (mut ctrl, mut geom, cuda_ri_k) =
-        match check_driver_input(read_driver_input(&ctrl_file, &mpi_operator), &mpi_operator)? {
+        match check_driver_input(&ctrl_file, &mpi_operator)? {
             DriverInput::PureMm => {
                 crate::md::run_pure_mm(&ctrl_file, &mpi_operator)?;
                 return Ok(());
@@ -342,12 +413,16 @@ pub fn main_driver() -> anyhow::Result<()> {
     let mut scf_data = scf_io::SCF::build(mol,&mpi_operator);
     #[cfg(feature = "experimental-cuda-ri-k")]
     if let Some(request) = cuda_ri_k {
-        scf_data.try_enable_cuda_ri_k(
+        let result = scf_data.try_enable_cuda_ri_k(
             request.device,
             request.batch_size,
             request.budget_bytes,
             &mpi_operator,
-        ).context("CUDA RI-K setup on rank 0")?;
+        );
+        match &mpi_operator {
+            Some(op) => result.with_context(|| format!("CUDA RI-J/K setup on rank {}", op.rank))?,
+            None => result.context("CUDA RI-K setup on rank 0")?,
+        }
     }
     time_mark.count("SCF");
     if resume_from_checkpoint {
@@ -894,6 +969,10 @@ fn try_performance_essential_calculations(
         .with_context(|| format!("SCF energy calculation on rank {rank}"))?;
     //println!("debug time mark SCF turn off");
     time_mark.count("SCF");
+    #[cfg(feature = "dual-ri-acceptance")]
+    if std::env::var_os("REST_TEST_MOLECULAR_JK").is_some() {
+        scf_data.verify_dual_molecular_jk(mpi_operator)?;
+    }
     if scf_data.mol.ctrl.max_memory_backup.is_some() {
         scf_data.mol.ctrl.max_memory = scf_data.mol.ctrl.max_memory_backup.clone();
     }

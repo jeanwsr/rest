@@ -1,6 +1,7 @@
 pub mod opt_flags;
 pub mod ovlp_probe;
 pub mod memory_batch;
+pub mod ri_host_preflight;
 pub mod memory_monitor;
 pub mod rstsr_util;
 pub mod buffer_pool;

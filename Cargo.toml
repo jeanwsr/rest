@@ -88,6 +88,7 @@ criterion = "0.4"
 
 [features]
 experimental-cuda-ri-k = ["dep:cudarc"]
+dual-ri-acceptance = ["experimental-cuda-ri-k", "mpi"]
 default = ["dftd3", "dftd4", "geometric-pyo3", "mpi", "librest2fch"]
 mpi = ["dep:mpi", "rest_tensors/mpi"]
 pexsi = ["mpi", "rest_tensors/pexsi"]

@@ -65,6 +65,9 @@ pub struct RIJKOption {
     /// Visible CUDA device for experimental orbital RI-K. Omit to run on the CPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuda_device: Option<usize>,
+    /// Enable the experimental two-rank, one-visible-device-per-rank RI-J/K path.
+    #[serde(default)]
+    pub cuda_mpi: bool,
     /// Maximum number of auxiliary columns expanded per GPU batch.
     #[serde_inline_default(8)]
     pub cuda_batch_size: usize,
@@ -115,6 +118,7 @@ impl Default for RIJKOption {
     fn default() -> Self {
         RIJKOption {
             cuda_device: None,
+            cuda_mpi: false,
             cuda_batch_size: 8,
             cuda_memory_mb: None,
             schwartz_threshold: 1e-12,
