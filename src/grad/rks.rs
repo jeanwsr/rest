@@ -238,8 +238,29 @@ impl RIRHFGradient<'_> {
         GRID_BLOCK_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
         GRID_BLOCK_ACTIVE_SUM.store(0, std::sync::atomic::Ordering::Relaxed);
         GRID_BLOCK_GTO_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let requested = match std::env::var("REST_XC_GRAD_ROWS").as_deref() {
+            Err(std::env::VarError::NotPresent) => None,
+            Ok("cpu") => Some(false),
+            Ok("cuda") => Some(true),
+            _ => panic!("REST_XC_GRAD_ROWS must be unset, cpu, or cuda"),
+        };
+        let supported = matches!(xc_data.xc_type, XCType::GGA)
+            && matches!(scf_data.scftype, crate::scf_io::SCFType::RHF)
+            && mol.spin_channel == 1
+            && !mol.geom.rrs_pbc
+            && self.mpi_operator.as_ref().is_none_or(|op| op.size == 1);
+        let contract_rows = requested.is_some() && supported;
+        let cuda_rows = contract_rows && requested == Some(true);
+        let row_density = contract_rows.then(|| &scf_data.density_matrix[0]);
+        if contract_rows {
+            println!("[xc-grad-rows] density-before-contraction");
+        } else if requested.is_some() && self.mpi_operator.as_ref().is_none_or(|op| op.rank == 0) {
+            eprintln!("[xc-grad-rows-fallback] using matrix contraction outside single-rank molecular RHF GGA");
+        }
         let t_pipeline = std::time::Instant::now();
-        let dao_vxc = get_vxc_rayon_new(&self, &xc_data, &grad_grids, mol, xc_block_mb as usize);
+        let dao_vxc = get_vxc_rayon_blocks(
+            &self, &xc_data, &grad_grids, mol, xc_block_mb as usize, row_density, cuda_rows,
+        );
         let t_pipeline = t_pipeline.elapsed();
         if self.scf_data.mol.ctrl.print_level >= 2 {
             let nthr = rayon::current_num_threads() as f64;
@@ -261,10 +282,12 @@ impl RIRHFGradient<'_> {
         // println!("Print dao_vxc: {:?}", dao_vxc);
         
         // contract dao_vxc and dm (tuv, uv -> tu)
-        let nao = mol.num_basis;
-        let mut dao_xc:Tsr<f64> = rt::zeros(([nao, 3], &xc_data.device));        
-        let dm = get_dm(scf_data, &xc_data.device);
-        dao_xc = 2.0 * (&dao_vxc * &dm.i((.., .., None))).sum_axes(1);
+        let dao_xc: Tsr<f64> = if contract_rows {
+            2.0 * dao_vxc
+        } else {
+            let dm = get_dm(scf_data, &xc_data.device);
+            2.0 * (&dao_vxc * &dm.i((.., .., None))).sum_axes(1)
+        };
         // println!("Finished calculating dao_xc");
         
         // scatter result to natm  
@@ -537,6 +560,39 @@ pub fn gga_grad_sum(vmat: &mut Tsr<f64>, ao: TsrView<f64>, wv: TsrView<f64>) {
     }
 }
 
+/// Contract each derivative row with the recorded density inside the grid
+/// block. In `Σν D[μ,ν] A[μ,g] B[ν,g]`, form `D B` before the rowwise sum.
+fn gga_grad_density_rows(ao: TsrView<f64>, wv: TsrView<f64>, density: &MatrixFull<f64>) -> MatrixFull<f64> {
+    let nao = ao.shape()[0];
+    let ng = ao.shape()[1];
+    let stride = nao * ng;
+    let ao = &ao.raw()[ao.offset()..];
+    let wv = &wv.raw()[wv.offset()..];
+    let mut rows = MatrixFull::new([nao, 3], 0.0);
+    if nao == 0 || ng == 0 {
+        return rows;
+    }
+    let fields = MatrixFullSlice { size: &[nao, 4 * ng], indicing: &[1, nao], data: &ao[..4 * stride] };
+    let mut projected = MatrixFull::new([nao, 4 * ng], 0.0);
+    _dgemm_full(density, 'N', &fields, 'N', &mut projected, 1.0, 0.0);
+    let q = &projected.data;
+    let second = [[4, 5, 6], [5, 7, 8], [6, 8, 9]];
+    for (axis, derivative) in second.into_iter().enumerate() {
+        for g in 0..ng {
+            let w = [wv[g], wv[g + ng], wv[g + 2 * ng], wv[g + 3 * ng]];
+            for mu in 0..nao {
+                let p = mu + g * nao;
+                let a = ao[p + (axis + 1) * stride];
+                let weighted = a * w[0] + ao[p + derivative[0] * stride] * w[1]
+                    + ao[p + derivative[1] * stride] * w[2] + ao[p + derivative[2] * stride] * w[3];
+                let sum = q[p] * w[0] + q[p + stride] * w[1]
+                    + q[p + 2 * stride] * w[2] + q[p + 3 * stride] * w[3];
+                rows.data[mu + axis * nao] += a * sum + weighted * q[p];
+            }
+        }
+    }
+    rows
+}
 
 pub fn tau_grad_dot(vmat: &mut Tsr<f64>, ao:TsrView<f64>, wv:TsrView<f64>) {
     // vtau ao_x
@@ -795,6 +851,18 @@ fn get_vxc_rayon(gradient_method: &RIRHFGradient, xc_data: &XCData, grids: &mut 
 /// per-thread share of the declared budget (`utilities::memory_batch::xc_grad_block_mb`),
 /// never `[ctrl] max_memory` itself.
 pub fn get_vxc_rayon_new(gradient_method: &RIRHFGradient, xc_data: &XCData, grids: &Grids, mol: &Molecule, block_mem_mb: usize) -> Tsr<f64> {
+    get_vxc_rayon_blocks(gradient_method, xc_data, grids, mol, block_mem_mb, None, false)
+}
+
+fn get_vxc_rayon_blocks(
+    gradient_method: &RIRHFGradient,
+    xc_data: &XCData,
+    grids: &Grids,
+    mol: &Molecule,
+    block_mem_mb: usize,
+    row_density: Option<&MatrixFull<f64>>,
+    cuda_rows: bool,
+) -> Tsr<f64> {
     let default_omp_num_threads = omp_get_num_threads_wrapper();
 
     let num_grids = grids.weights.len();
@@ -830,6 +898,24 @@ pub fn get_vxc_rayon_new(gradient_method: &RIRHFGradient, xc_data: &XCData, grid
     let block_settings = BlockSettings { ao_deriv, max_memory: block_mem_mb, blksize };
     let device = &xc_data.device;
     let deriv = 1usize;
+    let acc_shape = if row_density.is_some() { vec![num_basis, 3] } else { vec![num_basis, num_basis, 3] };
+    #[cfg(not(feature = "experimental-cuda-ri-k"))]
+    if cuda_rows {
+        eprintln!("[xc-grad-cuda-fallback] stage=preflight reason=build_without_cuda");
+    }
+    #[cfg(feature = "experimental-cuda-ri-k")]
+    let cuda = if cuda_rows {
+        match super::xc_rows_cuda::Session::new(num_basis, blksize) {
+            Ok(session) => Some(std::sync::Mutex::new(session)),
+            Err(error) => {
+                // No rows have been produced or added to the gradient yet.
+                eprintln!("[xc-grad-cuda-fallback] stage=preflight reason={error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // Accumulate grid block by grid block, one accumulator per worker, instead of buffering every
     // block result in an unbounded channel. Each block produces a [nao, nao, 3] matrix, so a
@@ -840,7 +926,7 @@ pub fn get_vxc_rayon_new(gradient_method: &RIRHFGradient, xc_data: &XCData, grid
         .par_block_loop(mol, grids, block_settings)
         .with_min_len(64)
         .fold(
-            || rt::zeros(([num_basis, num_basis, 3], device)),
+            || rt::zeros((acc_shape.clone(), device)),
             |mut acc, block| {
             omp_set_num_threads_wrapper(1);
 
@@ -895,8 +981,42 @@ pub fn get_vxc_rayon_new(gradient_method: &RIRHFGradient, xc_data: &XCData, grid
             let loc_ao = rt::asarray((&block.ao.data, ao_shape, device));
 
             let mut wv = loc_vxc * &loc_w.i((.., None));
+            if let Some(density) = row_density {
+                let t_contract = std::time::Instant::now();
+                wv.i_mut((.., 0)).mul_assign(0.5);
+                let compact;
+                let density = if let Some(idx) = idx_opt {
+                    compact = gather_submatrix_full(density, idx);
+                    &compact
+                } else {
+                    density
+                };
+                #[cfg(feature = "experimental-cuda-ri-k")]
+                let rows = if let Some(session) = &cuda {
+                    let t = std::time::Instant::now();
+                    let mut session = session.lock().expect("CUDA XC gradient session lock poisoned");
+                    session.contract(&block.ao.data, &wv.raw()[wv.offset()..][..4 * ng], density,
+                                     nbb, ng, t.elapsed().as_secs_f64())
+                        .expect("CUDA XC gradient row contraction failed")
+                } else {
+                    gga_grad_density_rows(loc_ao.view(), wv.view(), density)
+                };
+                #[cfg(not(feature = "experimental-cuda-ri-k"))]
+                let rows = gga_grad_density_rows(loc_ao.view(), wv.view(), density);
+                GRID_BLOCK_CONTRACT_NS.fetch_add(t_contract.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                for axis in 0..3 {
+                    let target = &mut acc.raw_mut()[axis * num_basis..(axis + 1) * num_basis];
+                    let values = &rows.data[axis * nbb..(axis + 1) * nbb];
+                    match idx_opt {
+                        Some(idx) => idx.iter().zip(values).for_each(|(&mu, &value)| target[mu] += value),
+                        None => target.iter_mut().zip(values).for_each(|(entry, &value)| *entry += value),
+                    }
+                }
+                return acc;
+            }
             let mut vmat_c = rt::zeros(([nbb, nbb, 3], device));
 
+            // Preserve the original profiling boundary after allocating vmat_c.
             let t_contract = std::time::Instant::now();
             match xc_data.xc_type {
                 XCType::LDA => {
@@ -930,7 +1050,7 @@ pub fn get_vxc_rayon_new(gradient_method: &RIRHFGradient, xc_data: &XCData, grid
             acc
         })
         .reduce(
-            || rt::zeros(([num_basis, num_basis, 3], device)),
+            || rt::zeros((acc_shape.clone(), device)),
             |mut acc, part| {
                 acc += part.view();
                 acc
@@ -939,6 +1059,10 @@ pub fn get_vxc_rayon_new(gradient_method: &RIRHFGradient, xc_data: &XCData, grid
 
     omp_set_num_threads_wrapper(default_omp_num_threads);
     vxc *= -1.0;
+    #[cfg(feature = "experimental-cuda-ri-k")]
+    if let Some(session) = cuda {
+        session.into_inner().expect("CUDA XC gradient session lock poisoned").report();
+    }
     vxc
 }
 
