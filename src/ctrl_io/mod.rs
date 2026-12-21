@@ -50,6 +50,10 @@ use log::{info, debug, warn, Level};
 use env_logger::{Builder, Target};
 use utilities::log::printlevel2loglevel;
 
+fn default_pbc_output() -> bool { true }
+fn default_pbc_coulomb_representation() -> String { "density_fit".into() }
+fn default_pbc_coulomb_fit_rcond() -> f64 { 1.0e-11 }
+
 pub fn parse_ctl(filename: String) -> anyhow::Result<(InputKeywords,GeomCell)> {
     let tmp_cont = fs::read_to_string(&filename[..])?;
     let tmp_keys = if let Ok(tmp_json) = serde_json::from_str::<serde_json::Value>(&tmp_cont[..]) {
@@ -69,6 +73,10 @@ pub fn parse_ctl_from_json(tmp_keys: &serde_json::Value) -> anyhow::Result<(Inpu
     check_top_level_blocks(tmp_keys)?;
     let mut tmp_input = parse_ctrl_keywords(tmp_keys)?;
     let mut tmp_geomcell = parse_geom_keywords(tmp_keys)?;
+    resolve_pbc_coulomb_default(&mut tmp_input, &tmp_geomcell,
+        tmp_keys.get("ctrl").and_then(serde_json::Value::as_object))?;
+    resolve_max_step_output(&mut tmp_input, &tmp_geomcell, tmp_keys);
+
     let mut tmp_geomtric = parse_geometric_keywords(tmp_keys)?;
     let mut tmp_quasiparticle=parse_quasiparticle_keywords(tmp_keys)?;
     let mut tmp_tddft = parse_tddft_keywords(tmp_keys)?;
@@ -124,6 +132,135 @@ fn check_top_level_blocks(tmp_keys: &serde_json::Value) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_optional_pbc_bool(
+    value: Option<&serde_json::Value>,
+    name: &str,
+) -> anyhow::Result<Option<bool>> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(enabled)) => Ok(Some(*enabled)),
+        Some(_) => anyhow::bail!("{name} must be a boolean"),
+    }
+}
+
+// Shared by the JSON and TOML input routes. Resolve geometry-dependent defaults
+// only after parse_geom_keywords; an explicit request must never disappear.
+fn parse_pbc_output_keywords(
+    input: &mut InputKeywords,
+    ctrl: &serde_json::Map<String, serde_json::Value>,
+) -> anyhow::Result<()> {
+    input.save_pbc_eigenval = ctrl.get("save_pbc_eigenval")
+        .and_then(serde_json::Value::as_bool).unwrap_or(true);
+    input.pbc_eigenval = match ctrl.get("pbc_eigenval") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(path)) if path.eq_ignore_ascii_case("none") => None,
+        Some(serde_json::Value::String(path)) => Some(path.clone()),
+        Some(_) => anyhow::bail!("pbc_eigenval must be a filename or none"),
+    };
+    if ctrl.get("pbc_eigenval").is_some_and(|value| !value.is_null())
+        && !ctrl.contains_key("save_pbc_eigenval")
+    {
+        input.save_pbc_eigenval = input.pbc_eigenval.is_some();
+    }
+    input.save_pbc_matrix = parse_optional_pbc_bool(
+        ctrl.get("save_pbc_matrix"), "save_pbc_matrix")?.unwrap_or(true);
+    input.save_pbc_coulomb = parse_optional_pbc_bool(
+        ctrl.get("save_pbc_coulomb"), "save_pbc_coulomb")?
+        .unwrap_or(input.save_pbc_matrix);
+    input.pbc_response_symmetry = parse_optional_pbc_bool(
+        ctrl.get("pbc_response_symmetry"), "pbc_response_symmetry")?.unwrap_or(true);
+    input.pbc_coulomb_representation = match ctrl.get("pbc_coulomb_representation") {
+        None | Some(serde_json::Value::Null) => default_pbc_coulomb_representation(),
+        Some(serde_json::Value::String(value)) if matches!(value.as_str(), "density_fit" | "raw_integrals") => value.clone(),
+        _ => anyhow::bail!("pbc_coulomb_representation must be density_fit or raw_integrals"),
+    };
+    input.pbc_coulomb_fit_rcond = match ctrl.get("pbc_coulomb_fit_rcond") {
+        None | Some(serde_json::Value::Null) => default_pbc_coulomb_fit_rcond(),
+        Some(serde_json::Value::Number(value)) => value.as_f64()
+            .filter(|x| x.is_finite() && *x > 0.0 && *x < 1.0e-3)
+            .ok_or_else(|| anyhow::anyhow!("pbc_coulomb_fit_rcond requires 0 < value < 1e-3"))?,
+        _ => anyhow::bail!("pbc_coulomb_fit_rcond must be a number, not a string or boolean"),
+    };
+    input.pbc_coulomb_aux_layers = parse_pbc_coulomb_layers_keyword(
+        ctrl.get("pbc_coulomb_aux_layers"), "pbc_coulomb_aux_layers", 0)?;
+    input.pbc_coulomb_near_layers = parse_pbc_coulomb_layers_keyword(
+        ctrl.get("pbc_coulomb_near_layers"), "pbc_coulomb_near_layers", 0)?;
+    if !input.save_pbc_coulomb && input.has_pbc_coulomb_layer_options() {
+        anyhow::bail!("pbc_coulomb_aux_layers and pbc_coulomb_near_layers require save_pbc_coulomb=true");
+    }
+    if input.save_pbc_coulomb && !input.save_pbc_matrix {
+        anyhow::bail!("save_pbc_coulomb requires save_pbc_matrix=true");
+    }
+    Ok(())
+}
+
+fn resolve_pbc_coulomb_default(
+    input: &mut InputKeywords,
+    geom: &GeomCell,
+    ctrl: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> anyhow::Result<()> {
+    if input.save_pbc_coulomb {
+        if let Some(reason) = input.pbc_coulomb_unavailable_reason(geom) {
+            let explicitly_enabled = ctrl.and_then(|values| values.get("save_pbc_coulomb"))
+                .and_then(serde_json::Value::as_bool) == Some(true);
+            if explicitly_enabled || input.has_pbc_coulomb_layer_options() {
+                anyhow::bail!("{reason}");
+            }
+            // Ordinary molecules, legacy RRS, 2D/3D, Cartesian bases and
+            // non-RI inputs retain their existing behavior under the default.
+            input.save_pbc_coulomb = false;
+        }
+    }
+    Ok(())
+}
+
+/// The original max_step interface prints the spectrum unless given a filename.
+/// Record explicit selection of the newer grid/export while the raw keys exist.
+fn resolve_max_step_output(input: &mut InputKeywords, geom: &GeomCell, keys: &serde_json::Value) {
+    if !geom.rrs_pbc || geom.max_step.is_empty()
+        || geom.rrs_pbc_cell_layers.is_some() || geom.rrs_pbc_pair_cutoff.is_some() {
+        return;
+    }
+    let ctrl = &keys["ctrl"];
+    input.pbc_max_step_extended = ctrl["save_pbc_matrix"].as_bool() == Some(true)
+        || keys["geom"]["gamma_center"].is_boolean();
+    if input.pbc_max_step_extended || input.spin_channel != 1 || input.spin_polarization
+        || (input.spin - 1.0).abs() > 1.0e-6 {
+        return;
+    }
+    input.save_pbc_matrix = false;
+    // Preserve even a mixed-case filename such as "NONE" on an original card.
+    // Gitee recognized exactly "none" and "None" as the stdout sentinel.
+    if let Some(path) = ctrl["pbc_eigenval"].as_str() {
+        input.pbc_eigenval = if matches!(path, "none" | "None") { None } else { Some(path.into()) };
+    }
+    input.save_pbc_eigenval = ctrl["save_pbc_eigenval"].as_bool()
+        .unwrap_or(input.pbc_eigenval.is_some());
+    if input.save_pbc_eigenval && input.pbc_eigenval.is_none() {
+        input.pbc_eigenval = Some(format!("{}.eigenval", geom.name));
+    }
+}
+
+fn parse_pbc_coulomb_layers_keyword(
+    value: Option<&serde_json::Value>,
+    name: &str,
+    minimum: usize,
+) -> anyhow::Result<Option<usize>> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(number)) => {
+            let integer = number.as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| anyhow::anyhow!("{name} must be an integer >= {minimum} representable as usize"))?;
+            if integer < minimum {
+                anyhow::bail!("{name} must be an integer >= {minimum} representable as usize");
+            }
+            Ok(Some(integer))
+        }
+        Some(_) => anyhow::bail!("{name} must be an integer >= {minimum} representable as usize; booleans, strings and fractional values are not accepted"),
+    }
 }
 
 fn parse_usize_list_keyword(value: &serde_json::Value) -> Vec<usize> {
@@ -577,7 +714,41 @@ pub struct InputKeywords {
     pub cube_orb_indices: Vec<[usize;3]>,
     pub cube_orb_type: String,
     // keyword for rrs-pbc output
+    #[serde(default = "default_pbc_output")]
+    pub save_pbc_eigenval: bool,
+    /// Optional legacy spelling for the spectrum output filename.
+    /// An explicit save_pbc_eigenval flag takes precedence over this alias.
+    #[serde(default)]
     pub pbc_eigenval: Option<String>,
+    /// Resolved max_step selection from an explicit matrix export or grid origin.
+    #[serde(default)]
+    pub pbc_max_step_extended: bool,
+    /// Export RRS matrices and the matching response sidecar by default.
+    #[serde(default = "default_pbc_output")]
+    pub save_pbc_matrix: bool,
+    /// Export a fitted-density/full-Coulomb response representation where supported.
+    /// The input parser resolves an omitted option to false outside modern,
+    /// spherical, auxiliary-basis 1D RRS; an explicit true is validated strictly.
+    #[serde(default = "default_pbc_output")]
+    pub save_pbc_coulomb: bool,
+    /// Use exact finite-domain symmetry in the response representation; false preserves v2.
+    #[serde(default = "default_pbc_output")]
+    pub pbc_response_symmetry: bool,
+    /// density_fit exports derived density coefficients and kernel representation;
+    /// raw_integrals preserves the previous raw-integral export for diagnostics.
+    #[serde(default = "default_pbc_coulomb_representation")]
+    pub pbc_coulomb_representation: String,
+    /// Relative eigenvalue cutoff in the diagonally scaled auxiliary fit metric.
+    #[serde(default = "default_pbc_coulomb_fit_rcond")]
+    pub pbc_coulomb_fit_rcond: f64,
+    /// Optional axial half-width of the local auxiliary fit domain (nonnegative).
+    /// None uses the smallest domain covering every retained pair endpoint.
+    #[serde(default)]
+    pub pbc_coulomb_aux_layers: Option<usize>,
+    /// Optional exported near-field compensation half-width (nonnegative).
+    /// None uses the automatic estimate plus two diagnostic tail layers.
+    #[serde(default)]
+    pub pbc_coulomb_near_layers: Option<usize>,
     //pub output_wfn_in_real_space: usize,
     //pub output_cube: bool,
     //pub output_molden: bool,
@@ -822,6 +993,34 @@ impl Default for InputKeywords {
 }
 
 impl InputKeywords {
+    pub(crate) fn has_pbc_coulomb_layer_options(&self) -> bool {
+        self.pbc_coulomb_aux_layers.is_some() || self.pbc_coulomb_near_layers.is_some()
+    }
+
+    pub(crate) fn pbc_coulomb_unavailable_reason(&self, geom: &GeomCell) -> Option<&'static str> {
+        if !self.save_pbc_matrix {
+            Some("save_pbc_coulomb requires save_pbc_matrix=true")
+        } else if !geom.rrs_pbc || geom.pbc_dim != 1 {
+            Some("save_pbc_coulomb requires rrs_pbc=true and pbc_dim=1")
+        } else if geom.rrs_pbc_pair_cutoff.is_some() == geom.rrs_pbc_cell_layers.is_some() {
+            Some("save_pbc_coulomb requires exactly one modern pair cutoff or cell-layer support")
+        } else if !self.basis_type.eq_ignore_ascii_case("spheric")
+            || !self.auxbas_type.eq_ignore_ascii_case("spheric")
+        {
+            Some("save_pbc_coulomb requires real spherical orbital and auxiliary bases")
+        } else if !self.use_auxbas {
+            Some("save_pbc_coulomb requires an auxiliary-basis RI setup")
+        } else {
+            None
+        }
+    }
+
+    /// Apply the same automatic applicability rule to programmatic/default
+    /// controls that did not pass through the user input parser.
+    pub(crate) fn pbc_coulomb_enabled(&self, geom: &GeomCell) -> bool {
+        self.save_pbc_coulomb && self.pbc_coulomb_unavailable_reason(geom).is_none()
+    }
+
     pub fn init_ctrl() -> InputKeywords {
         InputKeywords{
             // keywords for machine and debug info
@@ -941,7 +1140,16 @@ impl InputKeywords {
             cube_orb_indices: Vec::new(),
             cube_orb_type: String::from("wavefunction"),
             // keyword for rrs-pbc output
+            save_pbc_eigenval: true,
             pbc_eigenval: None,
+            pbc_max_step_extended: false,
+            save_pbc_matrix: true,
+            save_pbc_coulomb: true,
+            pbc_response_symmetry: true,
+            pbc_coulomb_representation: default_pbc_coulomb_representation(),
+            pbc_coulomb_fit_rcond: default_pbc_coulomb_fit_rcond(),
+            pbc_coulomb_aux_layers: None,
+            pbc_coulomb_near_layers: None,
             //output_wfn_in_real_space: 0,
             //output_cube: false,
             //output_molden: false,
@@ -2436,17 +2644,7 @@ pub fn parse_ctrl_keywords(tmp_keys: &serde_json::Value) -> anyhow::Result<Input
             // ================================================
             //  Keywords associated with the post-SCF analyais
             // ================================================
-            tmp_input.pbc_eigenval = match tmp_ctrl.get("pbc_eigenval").unwrap_or(&serde_json::Value::Null) {
-                serde_json::Value::String(tmp_op) => {
-                    let tmp = match tmp_op.as_str() {
-                        "none" => None,
-                        "None" => None,
-                        _ => Some(String::from(tmp_op))
-                    };
-                    tmp
-                }
-                _ => None
-            };
+            parse_pbc_output_keywords(&mut tmp_input, tmp_ctrl)?;
             tmp_input.outputs = match tmp_ctrl.get("outputs").unwrap_or(&serde_json::Value::Null) {
                 serde_json::Value::String(tmp_op) => {vec![tmp_op.to_lowercase()]},
                 serde_json::Value::Array(tmp_op) => {
@@ -2784,4 +2982,294 @@ pub fn parse_ctrl_keywords(tmp_keys: &serde_json::Value) -> anyhow::Result<Input
     }
 
     Ok(tmp_input)
+}
+
+#[cfg(test)]
+mod pbc_coulomb_layer_keyword_tests {
+    use super::parse_pbc_coulomb_layers_keyword;
+    use serde_json::json;
+
+    #[test]
+    fn optional_layer_keywords_preserve_zero_and_require_integer_values() {
+        assert_eq!(parse_pbc_coulomb_layers_keyword(None, "aux", 0).unwrap(), None);
+        assert_eq!(parse_pbc_coulomb_layers_keyword(Some(&json!(0)), "aux", 0).unwrap(), Some(0));
+        assert_eq!(parse_pbc_coulomb_layers_keyword(Some(&json!(64)), "near", 1).unwrap(), Some(64));
+        for layers in [65usize, 129, 1024] {
+            assert_eq!(parse_pbc_coulomb_layers_keyword(Some(&json!(layers)), "aux", 0).unwrap(), Some(layers));
+            assert_eq!(parse_pbc_coulomb_layers_keyword(Some(&json!(layers)), "near", 1).unwrap(), Some(layers));
+        }
+        for invalid in [json!(true), json!(false), json!(1.0), json!(0.5), json!(-1), json!("3")] {
+            assert!(parse_pbc_coulomb_layers_keyword(Some(&invalid), "aux", 0).is_err());
+            assert!(parse_pbc_coulomb_layers_keyword(Some(&invalid), "near", 1).is_err());
+        }
+        assert!(parse_pbc_coulomb_layers_keyword(Some(&json!(0)), "near", 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pbc_output_default_tests {
+    use super::{parse_pbc_output_keywords, resolve_pbc_coulomb_default, resolve_max_step_output, InputKeywords};
+    use crate::geom_io::{parse_geom_keywords, GeomCell};
+    use serde_json::{json, Value};
+
+    fn one_dimensional_input(ctrl: Value) -> Value {
+        json!({"ctrl": ctrl, "geom": {
+            "name": "output-default-test", "unit": "Bohr",
+            "rrs_pbc": true, "pbc_dim": 1,
+            "rrs_pbc_vec": [0.0, 0.0, 4.5], "unit_cell_index": [0, 1],
+            "rrs_pbc_cell_layers": 1, "k_points": [8],
+            "position": "H 0.0 0.0 -0.7\nH 0.0 0.0 0.7\n"
+        }})
+    }
+
+    // Exercise the exact output-keyword and geometry-resolution functions used
+    // by parse_ctrl_keywords / parse_ctl_from_json, without initializing the
+    // unrelated process-global logger or invoking basis loading / SCF.
+    fn parse_outputs(keys: &Value) -> anyhow::Result<InputKeywords> {
+        let mut input = InputKeywords::init_ctrl();
+        let ctrl = keys["ctrl"].as_object().unwrap();
+        parse_pbc_output_keywords(&mut input, ctrl)?;
+        let geom = parse_geom_keywords(keys)?;
+        resolve_pbc_coulomb_default(&mut input, &geom, Some(ctrl))?;
+        resolve_max_step_output(&mut input, &geom, keys);
+        Ok(input)
+    }
+
+    fn max_step_input(ctrl: Value) -> Value {
+        let mut keys = one_dimensional_input(ctrl);
+        keys["geom"].as_object_mut().unwrap().remove("rrs_pbc_cell_layers");
+        keys["geom"]["max_step"] = json!([3]);
+        keys
+    }
+
+    #[test]
+    fn max_step_original_named_file_uses_the_gitee_spectrum() {
+        for name in ["reference.eigenval", "NONE"] {
+            let input = parse_outputs(&max_step_input(json!({"pbc_eigenval":name}))).unwrap();
+            assert_eq!(input.pbc_eigenval.as_deref(), Some(name));
+            assert!(input.save_pbc_eigenval);
+            assert!(!input.pbc_max_step_extended && !input.save_pbc_matrix && !input.save_pbc_coulomb);
+        }
+    }
+
+    #[test]
+    fn max_step_without_output_keywords_uses_stdout_and_explicit_exports_use_the_new_grid() {
+        for ctrl in [json!({}), json!({"pbc_eigenval":"none"}), json!({"pbc_eigenval":"None"})] {
+            let input = parse_outputs(&max_step_input(ctrl)).unwrap();
+            assert!(input.pbc_eigenval.is_none());
+            assert!(!input.save_pbc_eigenval && !input.save_pbc_matrix && !input.pbc_max_step_extended);
+        }
+        let by_switch = parse_outputs(&max_step_input(json!({"save_pbc_eigenval": true}))).unwrap();
+        assert_eq!(by_switch.pbc_eigenval.as_deref(), Some("output-default-test.eigenval"));
+        assert!(!by_switch.pbc_max_step_extended);
+        let extended = parse_outputs(&max_step_input(json!({"save_pbc_matrix":true}))).unwrap();
+        assert!(extended.pbc_max_step_extended && extended.save_pbc_matrix);
+        let mut shifted = max_step_input(json!({"save_pbc_matrix":false}));
+        shifted["geom"]["gamma_center"] = json!(false);
+        assert!(parse_outputs(&shifted).unwrap().pbc_max_step_extended);
+    }
+
+    #[test]
+    fn constructor_and_serde_missing_fields_enable_outputs() {
+        let defaults = InputKeywords::default();
+        assert!(defaults.save_pbc_matrix && defaults.save_pbc_coulomb);
+        let mut serialized = serde_json::to_value(&defaults).unwrap();
+        for key in ["save_pbc_eigenval", "save_pbc_matrix", "save_pbc_coulomb"] {
+            serialized.as_object_mut().unwrap().remove(key);
+        }
+        let restored: InputKeywords = serde_json::from_value(serialized.clone()).unwrap();
+        assert!(restored.save_pbc_eigenval && restored.save_pbc_matrix && restored.save_pbc_coulomb);
+        serialized["save_pbc_matrix"] = json!(false);
+        serialized["save_pbc_coulomb"] = json!(false);
+        let disabled: InputKeywords = serde_json::from_value(serialized).unwrap();
+        assert!(!disabled.save_pbc_matrix && !disabled.save_pbc_coulomb);
+    }
+
+    #[test]
+    fn legacy_filename_alias_and_explicit_switch_keep_their_precedence() {
+        for (key, filename, enabled) in [
+            (json!({"pbc_eigenval":"Custom.FILE"}), Some("Custom.FILE"), true),
+            (json!({"pbc_eigenval":"None"}), None, false),
+            (json!({"pbc_eigenval":"Custom.FILE","save_pbc_eigenval":false}), Some("Custom.FILE"), false),
+            (json!({"pbc_eigenval":"none","save_pbc_eigenval":true}), None, true),
+        ] {
+            let input = parse_outputs(&one_dimensional_input(key)).unwrap();
+            assert_eq!(input.pbc_eigenval.as_deref(), filename);
+            assert_eq!(input.save_pbc_eigenval, enabled);
+        }
+    }
+
+    #[test]
+    fn response_symmetry_defaults_and_explicit_legacy_option() {
+        assert!(parse_outputs(&one_dimensional_input(json!({}))).unwrap().pbc_response_symmetry);
+        assert!(!parse_outputs(&one_dimensional_input(json!({"pbc_response_symmetry":false}))).unwrap().pbc_response_symmetry);
+        for value in [json!("false"),json!(0),json!(1)] {
+            assert!(parse_outputs(&one_dimensional_input(json!({"pbc_response_symmetry":value}))).is_err());
+        }
+        let mut serialized=serde_json::to_value(InputKeywords::default()).unwrap();
+        serialized.as_object_mut().unwrap().remove("pbc_response_symmetry");
+        let restored:InputKeywords=serde_json::from_value(serialized).unwrap();
+        assert!(restored.pbc_response_symmetry);
+    }
+
+    #[test]
+    fn json_and_toml_modern_1d_default_to_both_outputs() {
+        let json_text = serde_json::to_string(&one_dimensional_input(json!({}))).unwrap();
+        let json_keys: Value = serde_json::from_str(&json_text).unwrap();
+        let toml_keys: Value = toml::from_str(r#"
+[ctrl]
+[geom]
+name = "output-default-test"
+unit = "Bohr"
+rrs_pbc = true
+pbc_dim = 1
+rrs_pbc_vec = [0.0, 0.0, 4.5]
+unit_cell_index = [0, 1]
+rrs_pbc_cell_layers = 1
+k_points = [8]
+position = "H 0.0 0.0 -0.7\nH 0.0 0.0 0.7\n"
+"#).unwrap();
+        for keys in [json_keys, toml_keys] {
+            let input = parse_outputs(&keys).unwrap();
+            assert!(input.save_pbc_matrix && input.save_pbc_coulomb);
+        }
+    }
+
+    #[test]
+    fn distance_cutoff_also_enables_the_automatic_export() {
+        let mut keys = one_dimensional_input(json!({}));
+        keys["geom"].as_object_mut().unwrap().remove("rrs_pbc_cell_layers");
+        keys["geom"]["rrs_pbc_pair_cutoff"] = json!(6.0);
+        assert!(parse_outputs(&keys).unwrap().save_pbc_coulomb);
+    }
+
+    #[test]
+    fn explicit_false_disables_only_the_requested_output_and_dependents() {
+        let matrix_off = parse_outputs(&one_dimensional_input(
+            json!({"save_pbc_matrix": false}))).unwrap();
+        assert!(!matrix_off.save_pbc_matrix && !matrix_off.save_pbc_coulomb);
+        let coulomb_off = parse_outputs(&one_dimensional_input(
+            json!({"save_pbc_coulomb": false}))).unwrap();
+        assert!(coulomb_off.save_pbc_matrix && !coulomb_off.save_pbc_coulomb);
+        let inconsistent = one_dimensional_input(
+            json!({"save_pbc_matrix": false, "save_pbc_coulomb": true}));
+        assert!(parse_outputs(&inconsistent).unwrap_err().to_string().contains("save_pbc_matrix=true"));
+    }
+
+    #[test]
+    fn automatic_coulomb_skips_molecules_2d_3d_and_legacy_rrs() {
+        let mut molecule = one_dimensional_input(json!({}));
+        molecule["geom"]["rrs_pbc"] = json!(false);
+        molecule["geom"].as_object_mut().unwrap().remove("rrs_pbc_cell_layers");
+        let mut legacy = one_dimensional_input(json!({}));
+        legacy["geom"].as_object_mut().unwrap().remove("rrs_pbc_cell_layers");
+        legacy["geom"]["max_step"] = json!([2]);
+        let mut two_d = one_dimensional_input(json!({}));
+        two_d["geom"]["pbc_dim"] = json!(2);
+        two_d["geom"]["rrs_pbc_vec"] = json!([4.5, 0.0, 0.0, 0.0, 4.5, 0.0]);
+        let mut three_d = one_dimensional_input(json!({}));
+        three_d["geom"]["pbc_dim"] = json!(3);
+        three_d["geom"]["rrs_pbc_vec"] = json!([4.5, 0.0, 0.0, 0.0, 4.5, 0.0, 0.0, 0.0, 4.5]);
+        for (mut keys, matrix) in [(molecule,true), (legacy,false), (two_d,true), (three_d,true)] {
+            let input = parse_outputs(&keys).unwrap();
+            assert_eq!(input.save_pbc_matrix, matrix);
+            assert!(!input.save_pbc_coulomb);
+            keys["ctrl"]["save_pbc_coulomb"] = json!(true);
+            assert!(parse_outputs(&keys).is_err());
+        }
+    }
+
+    #[test]
+    fn unsupported_basis_or_ri_mode_skips_only_an_implicit_request() {
+        let keys = one_dimensional_input(json!({}));
+        let geom = parse_geom_keywords(&keys).unwrap();
+        let explicit = json!({"save_pbc_coulomb": true});
+        for mode in 0..3 {
+            let mut input = InputKeywords::init_ctrl();
+            match mode {
+                0 => input.basis_type = "cartesian".into(),
+                1 => input.auxbas_type = "cartesian".into(),
+                _ => input.use_auxbas = false,
+            }
+            assert!(!input.pbc_coulomb_enabled(&geom));
+            assert!(resolve_pbc_coulomb_default(&mut input, &geom, explicit.as_object()).is_err());
+            resolve_pbc_coulomb_default(&mut input, &geom, keys["ctrl"].as_object()).unwrap();
+            assert!(!input.save_pbc_coulomb);
+        }
+    }
+
+    #[test]
+    fn layer_options_are_active_under_defaults_and_rejected_when_disabled() {
+        let with_layers = one_dimensional_input(json!({
+            "pbc_coulomb_aux_layers": 2, "pbc_coulomb_near_layers": 4}));
+        let input = parse_outputs(&with_layers).unwrap();
+        assert!(input.save_pbc_coulomb);
+        assert_eq!(input.pbc_coulomb_aux_layers, Some(2));
+        assert_eq!(input.pbc_coulomb_near_layers, Some(4));
+        for ctrl in [
+            json!({"save_pbc_coulomb": false, "pbc_coulomb_aux_layers": 0}),
+            json!({"save_pbc_matrix": false, "pbc_coulomb_near_layers": 3}),
+        ] {
+            assert!(parse_outputs(&one_dimensional_input(ctrl)).is_err());
+        }
+        let mut unsupported = with_layers;
+        unsupported["geom"].as_object_mut().unwrap().remove("rrs_pbc_cell_layers");
+        assert!(parse_outputs(&unsupported).is_err());
+    }
+
+    #[test]
+    fn zero_near_layers_is_an_explicit_finite_domain_not_a_parse_error() {
+        let keys = one_dimensional_input(json!({"pbc_coulomb_near_layers": 0}));
+        let input = parse_outputs(&keys).unwrap();
+        assert_eq!(input.pbc_coulomb_near_layers, Some(0));
+        assert!(input.save_pbc_matrix && input.save_pbc_coulomb);
+        for value in [json!(-1), json!(0.5), json!(true), json!("0")] {
+            assert!(parse_outputs(&one_dimensional_input(
+                json!({"pbc_coulomb_near_layers": value}))).is_err());
+        }
+    }
+
+    #[test]
+    fn fitted_density_export_defaults_and_raw_compatibility_are_explicit() {
+        let input = parse_outputs(&one_dimensional_input(json!({}))).unwrap();
+        assert_eq!(input.pbc_coulomb_representation, "density_fit");
+        assert_eq!(input.pbc_coulomb_fit_rcond, 1.0e-11);
+        let input = parse_outputs(&one_dimensional_input(json!({
+            "pbc_coulomb_representation": "raw_integrals", "pbc_coulomb_fit_rcond": 1.0e-10}))).unwrap();
+        assert_eq!(input.pbc_coulomb_representation, "raw_integrals");
+        assert_eq!(input.pbc_coulomb_fit_rcond, 1.0e-10);
+        for value in [json!("unknown"), json!(true), json!(1)] {
+            assert!(parse_outputs(&one_dimensional_input(json!({"pbc_coulomb_representation": value}))).is_err());
+        }
+        for value in [json!(0), json!(-1), json!(1e-3), json!(true), json!("1e-11")] {
+            assert!(parse_outputs(&one_dimensional_input(json!({"pbc_coulomb_fit_rcond": value}))).is_err());
+        }
+    }
+
+    #[test]
+    fn output_switches_reject_non_boolean_values() {
+        for key in ["save_pbc_matrix", "save_pbc_coulomb"] {
+            for value in [json!(0), json!(1), json!(0.5), json!("true"), json!([])] {
+                let mut keys = one_dimensional_input(json!({}));
+                keys["ctrl"][key] = value;
+                assert!(parse_outputs(&keys).unwrap_err().to_string().contains("must be a boolean"));
+            }
+        }
+        let nulls = parse_outputs(&one_dimensional_input(json!({
+            "save_pbc_matrix": null, "save_pbc_coulomb": null}))).unwrap();
+        assert!(nulls.save_pbc_matrix && nulls.save_pbc_coulomb);
+    }
+
+    #[test]
+    fn programmatic_defaults_apply_the_same_geometry_gate() {
+        let mut input = InputKeywords::init_ctrl();
+        let mut geom = GeomCell::init_geom();
+        assert!(!input.pbc_coulomb_enabled(&geom));
+        geom.rrs_pbc = true;
+        geom.pbc_dim = 1;
+        geom.rrs_pbc_cell_layers = Some(0);
+        assert!(input.pbc_coulomb_enabled(&geom));
+        input.save_pbc_matrix = false;
+        assert!(!input.pbc_coulomb_enabled(&geom));
+    }
 }

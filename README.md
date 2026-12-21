@@ -514,7 +514,16 @@ torch_force_batch_inter = true
 
 ## RRS-PBC计算相关设置
 RRS-PBC方法是由张颖教授等提出的一种基于分子团簇计算结果的周期性电子结构模拟方法，相关论文见 Zhang, I.Y., Jiang, J., Gao, B. *et al.* RRS-PBC: a molecular approach for periodic systems. [*Sci. China Chem.* **57**, 1399–1404 (2014)](https://doi.org/10.1007/s11426-014-5183-y)。在 REST 中，RRS-PBC 相关的设置主要在 `[geom]` 区块中进行，请参考后续的说明。`[ctrl]`区块中的相关关键词包括：
-- `pbc_eigenval`: 取值String，用于指定存储k点和能级信息的文件路径。如果设置为`"none"`或`"None"`则直接打印到标准输出。缺省为`"none"`。
+- `save_pbc_eigenval` 控制能谱的输出位置。在原子对重建模式下缺省为 `true`，按体系名写文件。`pbc_eigenval` 可指定文件名。沿用旧卡时，单独设置 `pbc_eigenval = "none"` 会把能谱写到标准输出。两项同时出现时，显式布尔开关优先。
+- `save_pbc_matrix` 缺省为 `true`。在原子对重建模式下，REST 写出 `*_pair_matrix.h5`（实空间 Fock 和重叠矩阵）和 `*_pair_response.h5`（为后处理保留的基组与响应数据）。`*_pair_audit.json` 记录原子对匹配与质量检查。
+- `save_pbc_coulomb` 控制一维原生 RI 库仑数据导出。缺省行为取决于维度、基组和 RI 设置。二维输入可显式设为 `false`。一维可用 `pbc_coulomb_representation = "density_fit"`（缺省）或 `"raw_integrals"`。
+
+在已有的有限簇输入卡中，`[geom]` 下的 `rrs_pbc = true`、`pbc_dim`、`rrs_pbc_vec`、`unit_cell_index` 和 `k_points` 定义周期重建。传统闭壳层输入只指定 `max_step` 时沿用原能谱网格与文本格式，缺省打印到标准输出。显式设置 `save_pbc_matrix = true` 可对 `max_step` 请求扩展导出。要从簇内等价原子对构造实空间矩阵，可选择以下一种方式。
+
+- `rrs_pbc_pair_cutoff` 给出允许的原子对距离上限，沿用 `[geom].unit`。例如论文中的二维卡用埃作为长度单位，取 `rrs_pbc_pair_cutoff = 9.0`。
+- `rrs_pbc_cell_layers` 给出按晶胞邻接关系计数的整数层数。`rrs_pbc_edge_layers` 可用于从候选中排除边缘层。
+
+原子对重建使用 Python 的 NumPy 和 spglib。按晶胞层选择时还需要 SciPy。可通过 `REST_PYTHON` 指定解释器。
 
 ## GW-BSE计算相关设置
 

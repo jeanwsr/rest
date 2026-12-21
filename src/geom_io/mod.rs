@@ -60,6 +60,21 @@ pub struct GeomCell {
     pub rrs_pbc_vec: MatrixFull<f64>,
     pub max_step: Vec<usize>,
     pub k_points: Vec<usize>,
+    pub gamma_center: bool,
+    // Optional pair-based RRS-PBC path; lengths retain the input geom.unit.
+    pub rrs_pbc_pair_cutoff: Option<f64>,
+    pub rrs_pbc_boundary_buffer: f64,
+    /// Integer WS face-neighbor layers; mutually exclusive with pair_cutoff.
+    pub rrs_pbc_cell_layers: Option<usize>,
+    /// Number of outer ideal-neighbor atom rings to exclude from sampling.
+    pub rrs_pbc_edge_layers: Option<usize>,
+    /// Opt in to averaging equivalent pairs across the cluster. By default
+    /// the left endpoint is fixed to the atom specified by unit_cell_index.
+    pub rrs_pbc_spatial_average: bool,
+    /// Pre-SCF overlap screening, consulted only by the pair-based path.
+    pub rrs_pbc_overlap_check: bool,
+    /// Relative overlap-metric tolerance; dimensionless and strictly in (0, 1).
+    pub rrs_pbc_overlap_tol: f64,
 }
 
 //impl GeomCell {
@@ -173,6 +188,14 @@ impl GeomCell {
             rrs_pbc_vec     : MatrixFull::empty(),
             max_step        : vec![],
             k_points        : vec![],
+            gamma_center    : true,
+            rrs_pbc_pair_cutoff: None,
+            rrs_pbc_boundary_buffer: 0.0,
+            rrs_pbc_cell_layers: None,
+            rrs_pbc_edge_layers: None,
+            rrs_pbc_spatial_average: false,
+            rrs_pbc_overlap_check: true,
+            rrs_pbc_overlap_tol: 1.0e-3,
         }
     }
     pub fn copy(&mut self, name:String) -> GeomCell {
@@ -196,6 +219,14 @@ impl GeomCell {
         new_mol.pbc_dim = self.pbc_dim;
         new_mol.rrs_pbc_vec = self.rrs_pbc_vec.to_owned();
         new_mol.k_points = self.k_points.to_owned();
+        new_mol.gamma_center = self.gamma_center.to_owned();
+        new_mol.rrs_pbc_pair_cutoff = self.rrs_pbc_pair_cutoff;
+        new_mol.rrs_pbc_boundary_buffer = self.rrs_pbc_boundary_buffer;
+        new_mol.rrs_pbc_cell_layers = self.rrs_pbc_cell_layers;
+        new_mol.rrs_pbc_edge_layers = self.rrs_pbc_edge_layers;
+        new_mol.rrs_pbc_spatial_average = self.rrs_pbc_spatial_average;
+        new_mol.rrs_pbc_overlap_check = self.rrs_pbc_overlap_check;
+        new_mol.rrs_pbc_overlap_tol = self.rrs_pbc_overlap_tol;
         new_mol
     }
     pub fn get_nfree(&self) -> anyhow::Result<usize> {
@@ -1077,6 +1108,39 @@ pub fn test_parse() {
     }
 }
 
+fn parse_rrs_pbc_layers(value: &Value, keyword: &str) -> anyhow::Result<usize> {
+    let layers = value.as_u64().and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| anyhow::anyhow!("geom.{keyword} must be a nonnegative integer (not a float or string)"))?;
+    Ok(layers)
+}
+
+fn parse_rrs_pbc_distance(value: &Value, keyword: &str, positive: bool) -> anyhow::Result<f64> {
+    let requirement = if positive { "positive" } else { "nonnegative" };
+    let message = || format!(
+        "geom.{} must be a finite {} number or numeric string, in geom.unit",
+        keyword, requirement
+    );
+    let distance = match value {
+        Value::Number(number) => number.as_f64().ok_or_else(|| anyhow::anyhow!(message()))?,
+        Value::String(text) => text.trim().parse::<f64>()
+            .map_err(|_| anyhow::anyhow!(message()))?,
+        _ => anyhow::bail!(message()),
+    };
+    if !distance.is_finite() || (positive && distance <= 0.0) || (!positive && distance < 0.0) {
+        anyhow::bail!(message());
+    }
+    Ok(distance)
+}
+
+fn parse_rrs_pbc_overlap_tol(value: &Value) -> anyhow::Result<f64> {
+    let message = "geom.rrs_pbc_overlap_tol must be a finite number strictly between 0 and 1 (not a string or boolean)";
+    let tolerance = value.as_f64().ok_or_else(|| anyhow::anyhow!(message))?;
+    if !tolerance.is_finite() || tolerance <= 0.0 || tolerance >= 1.0 {
+        anyhow::bail!(message);
+    }
+    Ok(tolerance)
+}
+
 pub fn parse_geom_keywords(tmp_keys: &serde_json::Value) -> anyhow::Result<GeomCell> {
     //let tmp_cont = fs::read_to_string(&filename[..])?;
     //let tmp_keys: serde_json::Value = serde_json::from_str(&tmp_cont[..])?;
@@ -1098,6 +1162,61 @@ pub fn parse_geom_keywords(tmp_keys: &serde_json::Value) -> anyhow::Result<GeomC
                 serde_json::Value::Bool(tmp_str) => {*tmp_str},
                 other => {false},
             };
+            let explicit_overlap_options = tmp_geom.contains_key("rrs_pbc_overlap_check")
+                || tmp_geom.contains_key("rrs_pbc_overlap_tol");
+            if explicit_overlap_options && !tmp_geomcell.rrs_pbc {
+                anyhow::bail!("geom.rrs_pbc_overlap_check and geom.rrs_pbc_overlap_tol require geom.rrs_pbc = true");
+            }
+            // New opt-in lengths remain in geom.unit; conversion belongs to
+            // the pair-based RRS-PBC path, after geometry units are resolved.
+            if !tmp_geomcell.rrs_pbc && (tmp_geom.contains_key("rrs_pbc_pair_cutoff")
+                || tmp_geom.contains_key("rrs_pbc_boundary_buffer")
+                || tmp_geom.contains_key("rrs_pbc_cell_layers") || tmp_geom.contains_key("rrs_pbc_edge_layers")) {
+                anyhow::bail!("geom.rrs_pbc_pair_cutoff, geom.rrs_pbc_boundary_buffer and layer parameters require geom.rrs_pbc = true");
+            }
+            if tmp_geom.contains_key("rrs_pbc_cell_layers") && tmp_geom.contains_key("rrs_pbc_pair_cutoff") {
+                anyhow::bail!("geom.rrs_pbc_cell_layers and geom.rrs_pbc_pair_cutoff are mutually exclusive");
+            }
+            if tmp_geom.contains_key("rrs_pbc_edge_layers") && tmp_geom.contains_key("rrs_pbc_boundary_buffer") {
+                anyhow::bail!("geom.rrs_pbc_edge_layers and geom.rrs_pbc_boundary_buffer are mutually exclusive, including explicit zero");
+            }
+            tmp_geomcell.rrs_pbc_cell_layers = tmp_geom.get("rrs_pbc_cell_layers")
+                .map(|value| parse_rrs_pbc_layers(value, "rrs_pbc_cell_layers")).transpose()?;
+            tmp_geomcell.rrs_pbc_edge_layers = tmp_geom.get("rrs_pbc_edge_layers")
+                .map(|value| parse_rrs_pbc_layers(value, "rrs_pbc_edge_layers")).transpose()?;
+            tmp_geomcell.rrs_pbc_pair_cutoff = tmp_geom.get("rrs_pbc_pair_cutoff")
+                .map(|value| parse_rrs_pbc_distance(value, "rrs_pbc_pair_cutoff", true))
+                .transpose()?;
+            tmp_geomcell.rrs_pbc_boundary_buffer = tmp_geom.get("rrs_pbc_boundary_buffer")
+                .map(|value| parse_rrs_pbc_distance(value, "rrs_pbc_boundary_buffer", false))
+                .transpose()?.unwrap_or(0.0);
+            tmp_geomcell.rrs_pbc_spatial_average = tmp_geom.get("rrs_pbc_spatial_average")
+                .map(|value| value.as_bool().ok_or_else(|| anyhow::anyhow!(
+                    "geom.rrs_pbc_spatial_average must be a boolean (true or false)")))
+                .transpose()?.unwrap_or(false);
+            if tmp_geom.contains_key("rrs_pbc_spatial_average") && (!tmp_geomcell.rrs_pbc
+                || (tmp_geomcell.rrs_pbc_pair_cutoff.is_none() && tmp_geomcell.rrs_pbc_cell_layers.is_none())) {
+                anyhow::bail!("geom.rrs_pbc_spatial_average requires the pair-based RRS-PBC path: set geom.rrs_pbc=true and geom.rrs_pbc_cell_layers or geom.rrs_pbc_pair_cutoff; the legacy max_step path is unchanged");
+            }
+            if tmp_geomcell.rrs_pbc_edge_layers.is_some() && tmp_geomcell.rrs_pbc_pair_cutoff.is_none()
+                && tmp_geomcell.rrs_pbc_cell_layers.is_none() {
+                anyhow::bail!("geom.rrs_pbc_edge_layers requires geom.rrs_pbc_cell_layers or geom.rrs_pbc_pair_cutoff");
+            }
+            if tmp_geomcell.rrs_pbc_boundary_buffer > 0.0 && tmp_geomcell.rrs_pbc_pair_cutoff.is_none()
+                && tmp_geomcell.rrs_pbc_cell_layers.is_none() {
+                anyhow::bail!("geom.rrs_pbc_boundary_buffer > 0 requires geom.rrs_pbc_pair_cutoff; set a positive pair cutoff to enable the pair-based RRS-PBC path");
+            }
+            tmp_geomcell.rrs_pbc_overlap_check = tmp_geom.get("rrs_pbc_overlap_check")
+                .map(|value| value.as_bool().ok_or_else(|| anyhow::anyhow!(
+                    "geom.rrs_pbc_overlap_check must be a boolean (true or false)")))
+                .transpose()?.unwrap_or(true);
+            // Validate an explicitly supplied tolerance even when screening is disabled.
+            tmp_geomcell.rrs_pbc_overlap_tol = tmp_geom.get("rrs_pbc_overlap_tol")
+                .map(parse_rrs_pbc_overlap_tol).transpose()?.unwrap_or(1.0e-3);
+            if explicit_overlap_options && tmp_geomcell.rrs_pbc_pair_cutoff.is_none()
+                && tmp_geomcell.rrs_pbc_cell_layers.is_none() {
+                anyhow::bail!("geom.rrs_pbc_overlap_check and geom.rrs_pbc_overlap_tol require the pair-based RRS-PBC path: set geom.rrs_pbc_cell_layers or geom.rrs_pbc_pair_cutoff; the legacy max_step path is unchanged");
+            }
             tmp_geomcell.pbc_dim = match tmp_geom.get("pbc_dim").unwrap_or(&serde_json::Value::Null) {
                 serde_json::Value::String(tmp_str) => {tmp_str.to_lowercase().parse().unwrap_or(1_usize)},
                 serde_json::Value::Number(tmp_num) => {tmp_num.as_i64().unwrap_or(1) as usize},
@@ -1151,6 +1270,10 @@ pub fn parse_geom_keywords(tmp_keys: &serde_json::Value) -> anyhow::Result<GeomC
                     vals
                 },
                 other => {vec![]},
+            };
+            tmp_geomcell.gamma_center = match tmp_geom.get("gamma_center").unwrap_or(&serde_json::Value::Null) {
+                serde_json::Value::Bool(tmp_str) => {*tmp_str},
+                other => {true},
             };
             //rrs_pbc end
             let tmp_unit = match tmp_geom.get("unit").unwrap_or(&serde_json::Value::Null) {
@@ -1278,4 +1401,343 @@ pub fn parse_geom_keywords(tmp_keys: &serde_json::Value) -> anyhow::Result<GeomC
     }
     Ok(tmp_geomcell)
     
+}
+
+#[cfg(test)]
+mod rrs_pbc_pair_keyword_tests {
+    use super::{parse_geom_keywords, parse_rrs_pbc_layers, GeomCell, GeomUnit};
+    use serde_json::{json, Value};
+
+    fn input() -> Value {
+        json!({"geom": {
+            "name": "pair-cutoff-test",
+            "rrs_pbc": true,
+            "pbc_dim": 2,
+            "rrs_pbc_vec": [2.46, 0.0, 0.0, 1.23, 2.13, 0.0],
+            "unit_cell_index": [0, 1],
+            "max_step": [2, 3],
+            "k_points": [12, 18],
+            "unit": "Angstrom",
+            "position": "C 0.0 0.0 0.0\nC 0.0 1.42 0.0\n"
+        }})
+    }
+
+    fn parse_error(value: &Value) -> String {
+        match parse_geom_keywords(value) {
+            Ok(_) => panic!("Expected invalid pair-cutoff keywords to be rejected"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn spatial_average_defaults_off_and_explicit_values_survive_copy() {
+        assert!(!GeomCell::init_geom().rrs_pbc_spatial_average);
+        let mut value=input();
+        value["geom"]["rrs_pbc_cell_layers"]=json!(1);
+        assert!(!parse_geom_keywords(&value).unwrap().rrs_pbc_spatial_average);
+        for average in [false,true] {
+            value["geom"]["rrs_pbc_spatial_average"]=json!(average);
+            let mut parsed=parse_geom_keywords(&value).unwrap();
+            assert_eq!(parsed.rrs_pbc_spatial_average,average);
+            assert_eq!(parsed.copy("copied".into()).rrs_pbc_spatial_average,average);
+        }
+        for invalid in [json!(0),json!(1),json!("true"),json!("false"),json!(null),json!([])] {
+            value["geom"]["rrs_pbc_spatial_average"]=invalid;
+            assert!(parse_error(&value).contains("must be a boolean"));
+        }
+    }
+
+    #[test]
+    fn spatial_average_requires_modern_pair_input_when_explicit() {
+        let mut value=input();
+        value["geom"]["rrs_pbc_spatial_average"]=json!(false);
+        assert!(parse_error(&value).contains("requires the pair-based RRS-PBC path"));
+        value["geom"]["rrs_pbc_pair_cutoff"]=json!(5.0);
+        assert!(parse_geom_keywords(&value).is_ok());
+        value["geom"].as_object_mut().unwrap().remove("rrs_pbc_pair_cutoff");
+        value["geom"]["rrs_pbc"]=json!(false);
+        assert!(parse_error(&value).contains("requires the pair-based RRS-PBC path"));
+        value["geom"].as_object_mut().unwrap().remove("rrs_pbc_spatial_average");
+        assert!(parse_geom_keywords(&value).is_ok());
+    }
+
+    #[test]
+    fn integer_cell_and_edge_layers_are_independent_of_length_units_and_copy() {
+        for unit in ["Angstrom", "Bohr"] {
+            let mut value=input(); value["geom"]["unit"]=json!(unit);
+            value["geom"]["rrs_pbc_cell_layers"]=json!(3);
+            value["geom"]["rrs_pbc_edge_layers"]=json!(1);
+            let mut geom=parse_geom_keywords(&value).unwrap();
+            assert_eq!(geom.rrs_pbc_cell_layers,Some(3));
+            assert_eq!(geom.rrs_pbc_edge_layers,Some(1));
+            let copied=geom.copy("copy".into());
+            assert_eq!(copied.rrs_pbc_cell_layers,Some(3));
+            assert_eq!(copied.rrs_pbc_edge_layers,Some(1));
+            value["geom"]["rrs_pbc_cell_layers"]=json!(0);
+            assert_eq!(parse_geom_keywords(&value).unwrap().rrs_pbc_cell_layers,Some(0));
+        }
+    }
+
+    #[test]
+    fn layer_counts_above_the_former_resource_cap_are_accepted() {
+        for key in ["rrs_pbc_cell_layers", "rrs_pbc_edge_layers"] {
+            for layers in [129usize, 1024] {
+                assert_eq!(parse_rrs_pbc_layers(&json!(layers), key).unwrap(), layers);
+            }
+        }
+    }
+
+    #[test]
+    fn layer_parameters_reject_fractional_coercions_and_conflicting_modes() {
+        for key in ["rrs_pbc_cell_layers","rrs_pbc_edge_layers"] {
+            for bad in [json!(-1),json!(1.5),json!(1.0),json!(true),json!("3"),json!(null)] {
+                let mut value=input();value["geom"]["rrs_pbc_cell_layers"]=json!(3);
+                value["geom"][key]=bad;
+                assert!(parse_error(&value).contains(key));
+            }
+        }
+        let mut value=input();value["geom"]["rrs_pbc_cell_layers"]=json!(3);
+        value["geom"]["rrs_pbc_pair_cutoff"]=json!(8.0);
+        assert!(parse_error(&value).contains("mutually exclusive"));
+        value["geom"].as_object_mut().unwrap().remove("rrs_pbc_pair_cutoff");
+        value["geom"]["rrs_pbc_edge_layers"]=json!(1);
+        value["geom"]["rrs_pbc_boundary_buffer"]=json!(0);
+        assert!(parse_error(&value).contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn absent_keywords_keep_legacy_defaults_and_grid_parameters() {
+        let empty = GeomCell::init_geom();
+        assert_eq!(empty.rrs_pbc_pair_cutoff, None);
+        assert_eq!(empty.rrs_pbc_boundary_buffer, 0.0);
+        assert!(empty.rrs_pbc_overlap_check);
+        assert_eq!(empty.rrs_pbc_overlap_tol, 1.0e-3);
+        let geom = parse_geom_keywords(&input()).unwrap();
+        assert_eq!(geom.rrs_pbc_pair_cutoff, None);
+        assert_eq!(geom.rrs_pbc_boundary_buffer, 0.0);
+        assert_eq!(geom.rrs_pbc_cell_layers, None);
+        assert!(geom.rrs_pbc_overlap_check);
+        assert_eq!(geom.rrs_pbc_overlap_tol, 1.0e-3);
+        assert_eq!(geom.max_step, vec![2, 3]);
+        assert_eq!(geom.k_points, vec![12, 18]);
+        assert_eq!(geom.unit_cell_index, vec![0, 1]);
+        assert!(geom.rrs_pbc);
+    }
+
+    #[test]
+    fn ordinary_molecule_without_new_keywords_is_unchanged() {
+        let mut value = input();
+        value["geom"]["rrs_pbc"] = json!(false);
+        let geom = parse_geom_keywords(&value).unwrap();
+        assert!(!geom.rrs_pbc);
+        assert_eq!(geom.rrs_pbc_pair_cutoff, None);
+        assert_eq!(geom.rrs_pbc_cell_layers, None);
+        assert_eq!(geom.rrs_pbc_boundary_buffer, 0.0);
+        assert!(geom.rrs_pbc_overlap_check);
+        assert_eq!(geom.rrs_pbc_overlap_tol, 1.0e-3);
+    }
+
+    #[test]
+    fn overlap_defaults_apply_to_both_pair_modes_without_changing_selection() {
+        for (key, selection) in [("rrs_pbc_cell_layers", json!(3)),
+                                 ("rrs_pbc_pair_cutoff", json!(8.0))] {
+            let mut value = input();
+            value["geom"][key] = selection;
+            let geom = parse_geom_keywords(&value).unwrap();
+            assert!(geom.rrs_pbc_overlap_check);
+            assert_eq!(geom.rrs_pbc_overlap_tol, 1.0e-3);
+            assert_eq!(geom.rrs_pbc_cell_layers, if key == "rrs_pbc_cell_layers" { Some(3) } else { None });
+            assert_eq!(geom.rrs_pbc_pair_cutoff, if key == "rrs_pbc_pair_cutoff" { Some(8.0) } else { None });
+        }
+    }
+
+    #[test]
+    fn overlap_options_override_and_survive_clone_and_named_copy() {
+        for enabled in [true, false] {
+            let mut value = input();
+            value["geom"]["rrs_pbc_cell_layers"] = json!(4);
+            value["geom"]["rrs_pbc_overlap_check"] = json!(enabled);
+            value["geom"]["rrs_pbc_overlap_tol"] = json!(2.5e-4);
+            let mut geom = parse_geom_keywords(&value).unwrap();
+            let copied = geom.copy("overlap-copy".to_string());
+            let cloned = geom.clone();
+            for other in [&geom, &copied, &cloned] {
+                assert_eq!(other.rrs_pbc_overlap_check, enabled);
+                assert_eq!(other.rrs_pbc_overlap_tol, 2.5e-4);
+                assert_eq!(other.rrs_pbc_cell_layers, Some(4));
+            }
+        }
+    }
+
+    #[test]
+    fn overlap_check_requires_an_actual_boolean() {
+        for invalid in [json!("true"), json!("false"), json!(0), json!(1),
+                        json!(0.0), json!(null), json!([]), json!({})] {
+            let mut value = input();
+            value["geom"]["rrs_pbc_pair_cutoff"] = json!(8.0);
+            value["geom"]["rrs_pbc_overlap_check"] = invalid;
+            let error = parse_error(&value);
+            assert!(error.contains("geom.rrs_pbc_overlap_check must be a boolean"), "{}", error);
+        }
+    }
+
+    #[test]
+    fn overlap_tolerance_rejects_wrong_types_and_invalid_bounds_even_when_disabled() {
+        for enabled in [true, false] {
+            for invalid in [json!(0), json!(-1.0e-3), json!(1), json!(1.0), json!(2.0),
+                            json!("0.001"), json!("NaN"), json!("inf"),
+                            json!(true), json!(false), json!(null), json!([]), json!({})] {
+                let mut value = input();
+                value["geom"]["rrs_pbc_cell_layers"] = json!(4);
+                value["geom"]["rrs_pbc_overlap_check"] = json!(enabled);
+                value["geom"]["rrs_pbc_overlap_tol"] = invalid;
+                let error = parse_error(&value);
+                assert!(error.contains("geom.rrs_pbc_overlap_tol"), "{}", error);
+                assert!(error.contains("finite number strictly between 0 and 1"), "{}", error);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_overlap_options_require_rrs_and_pair_mode_including_disabled_check() {
+        for (key, setting) in [("rrs_pbc_overlap_check", json!(true)),
+                               ("rrs_pbc_overlap_check", json!(false)),
+                               ("rrs_pbc_overlap_tol", json!(1.0e-3))] {
+            for rrs_setting in [Some(json!(false)), None] {
+                let mut value = input();
+                if let Some(setting) = rrs_setting {
+                    value["geom"]["rrs_pbc"] = setting;
+                } else {
+                    value["geom"].as_object_mut().unwrap().remove("rrs_pbc");
+                }
+                value["geom"][key] = setting.clone();
+                value["geom"]["rrs_pbc_cell_layers"] = json!(4);
+                assert!(parse_error(&value).contains("require geom.rrs_pbc = true"));
+            }
+            let mut legacy = input();
+            legacy["geom"][key] = setting;
+            let error = parse_error(&legacy);
+            assert!(error.contains("require the pair-based RRS-PBC path"), "{}", error);
+            assert!(error.contains("legacy max_step path is unchanged"), "{}", error);
+        }
+    }
+
+    #[test]
+    fn numeric_lengths_and_numeric_strings_are_accepted() {
+        let mut numeric = input();
+        numeric["geom"]["rrs_pbc_pair_cutoff"] = json!(3.5);
+        numeric["geom"]["rrs_pbc_boundary_buffer"] = json!(0.75);
+        let geom = parse_geom_keywords(&numeric).unwrap();
+        assert_eq!(geom.rrs_pbc_pair_cutoff, Some(3.5));
+        assert_eq!(geom.rrs_pbc_boundary_buffer, 0.75);
+
+        let mut strings = input();
+        strings["geom"]["rrs_pbc_pair_cutoff"] = json!(" 3.5e0 ");
+        strings["geom"]["rrs_pbc_boundary_buffer"] = json!("7.5e-1");
+        let geom = parse_geom_keywords(&strings).unwrap();
+        assert_eq!(geom.rrs_pbc_pair_cutoff, Some(3.5));
+        assert_eq!(geom.rrs_pbc_boundary_buffer, 0.75);
+    }
+
+    #[test]
+    fn cutoff_alone_enables_the_path_with_default_zero_buffer() {
+        let mut value = input();
+        value["geom"]["rrs_pbc_pair_cutoff"] = json!(4);
+        let geom = parse_geom_keywords(&value).unwrap();
+        assert_eq!(geom.rrs_pbc_pair_cutoff, Some(4.0));
+        assert_eq!(geom.rrs_pbc_boundary_buffer, 0.0);
+    }
+
+    #[test]
+    fn lengths_retain_input_units_for_angstrom_and_bohr() {
+        for unit in ["Angstrom", "Bohr"] {
+            let mut value = input();
+            value["geom"]["unit"] = json!(unit);
+            value["geom"]["rrs_pbc_pair_cutoff"] = json!(3.5);
+            value["geom"]["rrs_pbc_boundary_buffer"] = json!(0.75);
+            let geom = parse_geom_keywords(&value).unwrap();
+            assert_eq!(geom.rrs_pbc_pair_cutoff, Some(3.5));
+            assert_eq!(geom.rrs_pbc_boundary_buffer, 0.75);
+            if unit == "Angstrom" {
+                assert!(matches!(geom.unit, GeomUnit::Angstrom));
+            } else {
+                assert!(matches!(geom.unit, GeomUnit::Bohr));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_cutoffs_report_the_keyword_and_positive_finite_requirement() {
+        for invalid in [json!(0), json!(-1.0), json!("0"), json!("-2.0"),
+                        json!("NaN"), json!("inf"), json!("-inf"),
+                        json!("not-a-number"), json!(null), json!(true), json!([3.0])] {
+            let mut value = input();
+            value["geom"]["rrs_pbc_pair_cutoff"] = invalid;
+            let error = parse_error(&value);
+            assert!(error.contains("geom.rrs_pbc_pair_cutoff"), "{}", error);
+            assert!(error.contains("finite positive"), "{}", error);
+        }
+    }
+
+    #[test]
+    fn invalid_buffers_report_the_keyword_and_nonnegative_finite_requirement() {
+        for invalid in [json!(-1.0), json!("-0.1"), json!("NaN"), json!("inf"),
+                        json!("-inf"), json!("bad"), json!(null), json!(false), json!({})] {
+            let mut value = input();
+            value["geom"]["rrs_pbc_pair_cutoff"] = json!(3.5);
+            value["geom"]["rrs_pbc_boundary_buffer"] = invalid;
+            let error = parse_error(&value);
+            assert!(error.contains("geom.rrs_pbc_boundary_buffer"), "{}", error);
+            assert!(error.contains("finite nonnegative"), "{}", error);
+        }
+    }
+
+    #[test]
+    fn positive_buffer_requires_a_cutoff_but_explicit_zero_keeps_legacy_path() {
+        let mut positive = input();
+        positive["geom"]["rrs_pbc_boundary_buffer"] = json!(0.2);
+        let error = parse_error(&positive);
+        assert!(error.contains("rrs_pbc_boundary_buffer > 0"), "{}", error);
+        assert!(error.contains("requires geom.rrs_pbc_pair_cutoff"), "{}", error);
+        for zero in [json!(0), json!("0.0")] {
+            let mut value = input();
+            value["geom"]["rrs_pbc_boundary_buffer"] = zero;
+            let geom = parse_geom_keywords(&value).unwrap();
+            assert_eq!(geom.rrs_pbc_pair_cutoff, None);
+            assert_eq!(geom.rrs_pbc_boundary_buffer, 0.0);
+        }
+    }
+
+    #[test]
+    fn explicit_new_keywords_require_rrs_pbc_even_when_buffer_is_zero() {
+        for (keyword, number) in [("rrs_pbc_pair_cutoff", 3.5),
+                                  ("rrs_pbc_boundary_buffer", 0.0)] {
+            let mut value = input();
+            value["geom"]["rrs_pbc"] = json!(false);
+            value["geom"][keyword] = json!(number);
+            let error = parse_error(&value);
+            assert!(error.contains("require geom.rrs_pbc = true"), "{}", error);
+        }
+    }
+
+    #[test]
+    fn clone_and_named_copy_preserve_new_fields_and_units() {
+        let mut value = input();
+        value["geom"]["unit"] = json!("Bohr");
+        value["geom"]["rrs_pbc_pair_cutoff"] = json!(7.0);
+        value["geom"]["rrs_pbc_boundary_buffer"] = json!(1.5);
+        let mut geom = parse_geom_keywords(&value).unwrap();
+        let cloned = geom.clone();
+        let copied = geom.copy("copy-test".to_string());
+        for other in [&cloned, &copied] {
+            assert_eq!(other.rrs_pbc_pair_cutoff, Some(7.0));
+            assert_eq!(other.rrs_pbc_boundary_buffer, 1.5);
+            assert!(matches!(other.unit, GeomUnit::Bohr));
+            assert!(other.rrs_pbc);
+        }
+        assert_eq!(copied.name, "copy-test");
+        assert_eq!(geom.name, "pair-cutoff-test");
+        let mut legacy = parse_geom_keywords(&input()).unwrap();
+        assert_eq!(legacy.copy("legacy-copy".to_string()).rrs_pbc_pair_cutoff, None);
+    }
 }

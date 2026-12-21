@@ -268,6 +268,7 @@ impl Molecule {
         if let Some(xc_data) = &xc_data {
             xc_data.summary(ctrl.print_level);
         }
+        crate::dft::nlc::validate_rrs_request(&dfadef, &ctrl, &geom)?;
         if let Some(stop_at) = &ctrl.stop_at {
             if stop_at == "parse_xc" {
                 std::process::exit(0);
