@@ -384,21 +384,21 @@ pub fn main_driver() -> anyhow::Result<()> {
 
         return Ok(())
     }
-    //check rrs-pbc
-    let mut rrs_pbc_index_map = HashMap::new();
-    let mut unit_cell_elem = vec![];
-    if mol.geom.rrs_pbc {
-        rrs_pbc::rrs_pbc_check(&mol);
-        (rrs_pbc_index_map, unit_cell_elem) = rrs_pbc::rrs_pbc_match(&mol);
+    let prepare_rrs = |mol: &Molecule| {
+        rrs_pbc::rrs_pbc_check(mol);
+        let (index_map, elements) = rrs_pbc::rrs_pbc_match(mol);
         if mol.ctrl.print_level >= 1 {
             println!("RRS-PBC check result:");
-            for key in rrs_pbc_index_map.keys() {
-                println!("For step path = {:?}, found target index = {:?}",key,rrs_pbc_index_map.get(key).unwrap());
-            };
-        };
-    }
-
-
+            for (step, indices) in &index_map {
+                println!("For step path = {:?}, found target index = {:?}", step, indices);
+            }
+        }
+        (index_map, elements)
+    };
+    // Pair preflight needs the AO layout. SCF::build restores it for checkpoint bases.
+    let defer_rrs = mol.geom.rrs_pbc && mol.ctrl.basis_path == "chkfile"
+        && (mol.geom.rrs_pbc_pair_cutoff.is_some() || mol.geom.rrs_pbc_cell_layers.is_some());
+    let mut rrs_mapping = (mol.geom.rrs_pbc && !defer_rrs).then(|| prepare_rrs(&mol));
 
     // initialize the time record
     // initialize the SCF procedure
@@ -411,6 +411,9 @@ pub fn main_driver() -> anyhow::Result<()> {
         .map(|qp| qp.resume_from_checkpoint)
         .unwrap_or(false);
     let mut scf_data = scf_io::SCF::build(mol,&mpi_operator);
+    if defer_rrs {
+        rrs_mapping = Some(prepare_rrs(&scf_data.mol));
+    }
     #[cfg(feature = "experimental-cuda-ri-k")]
     if let Some(request) = cuda_ri_k {
         let result = scf_data.try_enable_cuda_ri_k(
@@ -713,7 +716,7 @@ pub fn main_driver() -> anyhow::Result<()> {
     //===================================
     // Now for rrs-pbc calculations
     //===================================
-    if scf_data.mol.geom.rrs_pbc {
+    if let Some((rrs_pbc_index_map, unit_cell_elem)) = rrs_mapping {
         time_mark.count_start("RRS-PBC");
         rrs_pbc::rrs_pbc_output(&scf_data,unit_cell_elem,rrs_pbc_index_map);
         time_mark.count("RRS-PBC");

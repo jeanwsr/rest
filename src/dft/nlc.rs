@@ -18,6 +18,55 @@ use super::contract_vxc_0;
 use super::{prepare_tabulated_sigma, Grids};
 use crate::molecule_io::Molecule;
 
+/// Check requests that consume the finite-cluster VV10 reference in RRS-PBC.
+/// Pair H/S export uses the converged first derivative. Response and derivative
+/// drivers that would require further nonlocal terms are checked separately.
+pub(crate) fn validate_rrs_request(
+    dfa: &super::parse_xc::DFAdef,
+    ctrl: &crate::ctrl_io::InputKeywords,
+    geom: &crate::geom_io::GeomCell,
+) -> anyhow::Result<()> {
+    use crate::analdrv::config::AnalDrvTask;
+    use crate::ctrl_io::JobType;
+
+    if !geom.rrs_pbc || !dfa.is_nlc() {
+        return Ok(());
+    }
+    if !matches!(ctrl.job_type, JobType::SinglePoint | JobType::NumDipole) {
+        anyhow::bail!(
+            "VV10 currently supports single-point SCF energies and numerical electric dipoles; \
+             force, geometry optimization, normal modes and MD are not implemented with the complete NLC derivatives."
+        );
+    }
+    if ctrl.hessian.is_some() || ctrl.tddft.is_some() || ctrl.check_stab != "off"
+        || ctrl.analdrv_tasks.iter().any(|task| !matches!(task, AnalDrvTask::Multipole))
+    {
+        anyhow::bail!(
+            "VV10 Hessian/CP-SCF, TDDFT and SCF stability requests require an NLC response kernel that is not implemented."
+        );
+    }
+    if ctrl.quasiparticle_methods.is_some() {
+        anyhow::bail!(
+            "VV10 with GW/BSE is not implemented: the quasiparticle XC-component paths do not yet preserve the complete NLC functional."
+        );
+    }
+    for output in &ctrl.outputs {
+        match output.trim().to_ascii_lowercase().as_str() {
+            "tabulated_exc" => anyhow::bail!(
+                "The tabulated_exc output does not include the nonlocal VV10 contribution."
+            ),
+            "num_force" | "force_for_ghost_point_charges" => anyhow::bail!(
+                "The requested force output is not validated for the complete VV10 functional."
+            ),
+            "gw" | "bse" | "response_bse" | "nonlinear_bse" | "dynamic_bse" => anyhow::bail!(
+                "GW/BSE response output is not implemented for the complete VV10 functional."
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Grid points below this density are discarded in both quadratures, matching
 /// the reference implementation.
 const RHO_THRESHOLD: f64 = 1.0e-8;
@@ -313,4 +362,154 @@ pub fn vv10_exc_vxc(
 
     let vxc_upper = vxc_mat.to_matrixupper();
     (exc_total, vec![vxc_upper; spin_channel])
+}
+
+#[cfg(test)]
+mod rrs_vv10_tests {
+    use super::*;
+    use crate::analdrv::config::AnalDrvTask;
+    use crate::ctrl_io::{InputKeywords, JobType};
+    use crate::dft::parse_xc::parse_and_derive;
+    use crate::geom_io::GeomCell;
+    use tensors::RIFull;
+
+    #[test]
+    fn numerical_dipoles_and_scf_density_multipoles_are_admitted() {
+        let mut geom = GeomCell::init_geom();
+        geom.rrs_pbc = true;
+        for spin in [1, 2] {
+            let dfa = parse_and_derive("wb97x-v", spin, 0);
+            let mut ctrl = InputKeywords::init_ctrl();
+            ctrl.spin_channel = spin;
+            ctrl.spin_polarization = spin == 2;
+            assert!(validate_rrs_request(&dfa, &ctrl, &geom).is_ok());
+            ctrl.analdrv_tasks = vec![AnalDrvTask::Multipole];
+            assert!(validate_rrs_request(&dfa, &ctrl, &geom).is_ok());
+            ctrl.job_type = JobType::NumDipole;
+            assert!(validate_rrs_request(&dfa, &ctrl, &geom).is_ok());
+        }
+    }
+
+    #[test]
+    fn rrs_kernel_and_nuclear_derivative_guards_are_scoped() {
+        let vv10 = parse_and_derive("wb97x-v", 1, 0);
+        let pbe = parse_and_derive("pbe", 1, 0);
+        let d3 = parse_and_derive("wb97x-d3bj", 1, 0);
+        let mut geom = GeomCell::init_geom();
+        let mut ctrl = InputKeywords::init_ctrl();
+        ctrl.job_type = JobType::Force;
+        assert!(validate_rrs_request(&vv10, &ctrl, &geom).is_ok());
+        geom.rrs_pbc = true;
+        assert!(validate_rrs_request(&pbe, &ctrl, &geom).is_ok());
+        assert!(validate_rrs_request(&d3, &ctrl, &geom).is_ok());
+        let err = validate_rrs_request(&vv10, &ctrl, &geom).unwrap_err();
+        assert!(err.to_string().contains("complete NLC derivatives"));
+        ctrl.job_type = JobType::SinglePoint;
+        ctrl.tddft = Some(Default::default());
+        let err = validate_rrs_request(&vv10, &ctrl, &geom).unwrap_err();
+        assert!(err.to_string().contains("NLC response kernel"));
+    }
+
+    fn fixture(spin_channel: usize) -> (Molecule, Grids, Vec<MatrixFull<f64>>) {
+        let mut mol = Molecule::init_mol();
+        mol.num_basis = 2;
+        mol.spin_channel = spin_channel;
+        let grids = Grids {
+            ao: Some(MatrixFull::from_vec([2, 3], vec![1.0, 0.3, 0.7, -0.2, 0.4, 0.8]).unwrap()),
+            aop: Some(RIFull::from_vec([2, 3, 3], vec![
+                0.1, 0.2, -0.3, 0.1, 0.2, -0.1,
+                0.2, -0.1, 0.1, 0.3, -0.2, 0.2,
+                -0.1, 0.2, 0.2, -0.2, 0.1, 0.3,
+            ]).unwrap()),
+            coordinates: vec![[0.0, 0.0, 0.0], [0.7, -0.2, 0.3], [-0.4, 0.8, 0.2]],
+            weights: vec![0.3, 0.5, 0.2],
+            parallel_balancing: vec![0..3],
+            non0tab: None,
+            ao_cutoff: 0.0,
+            ao_compressed: None,
+            aop_compressed: None,
+            atm_idx: vec![0; 3],
+            quadrature_weights: vec![0.3, 0.5, 0.2],
+            ao_atm: vec![0, 0],
+            atm_coords: vec![[0.0; 3]],
+        };
+        let dm = if spin_channel == 1 {
+            vec![MatrixFull::from_vec([2, 2], vec![0.7, 0.1, 0.1, 0.4]).unwrap()]
+        } else {
+            vec![
+                MatrixFull::from_vec([2, 2], vec![0.4, 0.02, 0.02, 0.2]).unwrap(),
+                MatrixFull::from_vec([2, 2], vec![0.3, 0.08, 0.08, 0.2]).unwrap(),
+            ]
+        };
+        (mol, grids, dm)
+    }
+
+    #[test]
+    fn zero_density_gives_zero_nlc_energy_and_potential() {
+        for spin in [1, 2] {
+            let (mol, grids, mut dm) = fixture(spin);
+            dm.iter_mut().for_each(|m| m.data.fill(0.0));
+            let (energy, potential) = vv10_exc_vxc(&mol, &grids, &dm, 6.0, 0.01);
+            assert_eq!(energy, 0.0);
+            assert!(potential.iter().all(|v| v.data.iter().all(|x| *x == 0.0)));
+        }
+    }
+
+    #[test]
+    fn nlc_potential_matches_density_matrix_finite_difference_for_both_spins() {
+        let direction = [0.17, -0.09, -0.09, 0.11];
+        let step = 1.0e-5;
+        for spin in [1, 2] {
+            let (mol, grids, dm) = fixture(spin);
+            let (_, potential) = vv10_exc_vxc(&mol, &grids, &dm, 6.0, 0.01);
+            for channel in 0..spin {
+                let mut plus = dm.clone();
+                let mut minus = dm.clone();
+                for i in 0..4 {
+                    plus[channel].data[i] += step * direction[i];
+                    minus[channel].data[i] -= step * direction[i];
+                }
+                let ep = vv10_exc_vxc(&mol, &grids, &plus, 6.0, 0.01).0;
+                let em = vv10_exc_vxc(&mol, &grids, &minus, 6.0, 0.01).0;
+                let finite_difference = (ep - em) / (2.0 * step);
+                // MatrixUpper column-packed order: (00, 01, 11).
+                let v = &potential[channel].data;
+                let analytic = v[0] * direction[0] + v[1] * (direction[1] + direction[2]) + v[2] * direction[3];
+                assert!((finite_difference - analytic).abs() < 1.0e-9,
+                    "spin {spin}, channel {channel}: numerical {finite_difference}, analytic {analytic}");
+            }
+        }
+        let (mol_r, grid_r, dm_r) = fixture(1);
+        let (mol_u, grid_u, dm_u) = fixture(2);
+        let (er, vr) = vv10_exc_vxc(&mol_r, &grid_r, &dm_r, 6.0, 0.01);
+        let (eu, vu) = vv10_exc_vxc(&mol_u, &grid_u, &dm_u, 6.0, 0.01);
+        assert!((er - eu).abs() < 1.0e-14);
+        for channel in 0..2 {
+            assert!(vr[0].data.iter().zip(&vu[channel].data).all(|(r, u)| (r-u).abs() < 1.0e-14));
+        }
+    }
+
+    #[test]
+    fn grid_density_and_sigma_derivatives_match_finite_difference() {
+        let rho = [0.4, 0.9, 0.2];
+        let sigma = [0.07, 0.02, 0.13];
+        let weights = [0.3, -0.1, 0.8];
+        let coords = [[0.0, 0.0, 0.0], [0.7, -0.2, 0.3], [-0.4, 0.8, 0.2]];
+        let (_, vrho, vsigma) = vv10_grid_quantities(&rho, &sigma, &weights, &coords, 6.0, 0.01, 0);
+        let energy = |r: &[f64], s: &[f64]| {
+            let exc = vv10_grid_quantities(r, s, &weights, &coords, 6.0, 0.01, 0).0;
+            r.iter().zip(weights).zip(exc).map(|((&rho, weight), e)| rho * weight * e).sum::<f64>()
+        };
+        let step = 1.0e-5;
+        for i in 0..3 {
+            let mut rp = rho; let mut rm = rho;
+            rp[i] += step; rm[i] -= step;
+            let fd_rho = (energy(&rp, &sigma) - energy(&rm, &sigma)) / (2.0 * step);
+            assert!((fd_rho - weights[i] * vrho[i]).abs() < 1.0e-9);
+            let mut sp = sigma; let mut sm = sigma;
+            sp[i] += step; sm[i] -= step;
+            let fd_sigma = (energy(&rho, &sp) - energy(&rho, &sm)) / (2.0 * step);
+            assert!((fd_sigma - weights[i] * vsigma[i]).abs() < 1.0e-9);
+        }
+    }
 }

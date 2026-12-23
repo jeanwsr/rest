@@ -513,8 +513,20 @@ torch_force_batch_inter = true
 ```
 
 ## RRS-PBC计算相关设置
-RRS-PBC方法是由张颖教授等提出的一种基于分子团簇计算结果的周期性电子结构模拟方法，相关论文见 Zhang, I.Y., Jiang, J., Gao, B. *et al.* RRS-PBC: a molecular approach for periodic systems. [*Sci. China Chem.* **57**, 1399–1404 (2014)](https://doi.org/10.1007/s11426-014-5183-y)。在 REST 中，RRS-PBC 相关的设置主要在 `[geom]` 区块中进行，请参考后续的说明。`[ctrl]`区块中的相关关键词包括：
-- `pbc_eigenval`: 取值String，用于指定存储k点和能级信息的文件路径。如果设置为`"none"`或`"None"`则直接打印到标准输出。缺省为`"none"`。
+
+RRS-PBC从有限簇的自洽 Fock 矩阵和重叠矩阵重建周期体系的能带。方法出处见 Zhang, I.Y., Jiang, J., Gao, B. *et al.* [*Sci. China Chem.* **57**, 1399–1404 (2014)](https://doi.org/10.1007/s11426-014-5183-y)。
+
+RRS-PBC算法目前主要适用于一维、二维周期闭壳层体系。暂时不支持开壳层和限制性开壳层。
+
+`[ctrl]`输出参数如下。文件名中的`<name>`取自`[geom]`的`name`。
+
+| 参数                  | 默认值    | 用途                                                                                                                                                              |
+| ------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `save_pbc_eigenval` | `true` | 将能带写入`<name>_pair.eigenval`。设为`false`时将能带打印到标准输出。                                                                                                               |
+| `save_pbc_matrix`   | `true` | 设为`true`时一并写出 `<name>_pair_matrix.h5`（实空间 Fock、重叠矩阵和能带数据）、`<name>_pair_response.h5`（响应后处理所需的基组和原子对信息）和`<name>_pair_audit.json`（原子对取样和质量检查报告）。设为`false`时跳过这三个文件。 |
+| `save_pbc_coulomb`  | 自动确定   | 一维、启用RI-V、轨道基和辅助基均为实球谐基且 `save_pbc_matrix = true` 时，默认将对称压缩的密度拟合系数写入`<name>_pair_response.h5`。设为`false`可关闭库仑数据导出。                                               |
+
+> **兼容旧输入卡。**`[ctrl]`中的`pbc_eigenval`是旧卡用来指定能谱文件名的关键词。单独设为`"none"`或`"None"`时将能带打印到标准输出。同时设置`save_pbc_eigenval`时，由该布尔开关决定写文件还是打印。新卡使用`save_pbc_eigenval`即可采用默认命名。
 
 ## GW-BSE计算相关设置
 
@@ -1243,46 +1255,35 @@ fchk_writer = "rust"
         ext_field_dipole = [0.0, 0.1, 0.0]
         ```
 ### RRS-PBC 方法相关设置
-- `rrs_pbc`: 取值为bool。如果设置为true则启动RRS-PBC计算。缺省为false
--  `unit_cell_index`: 取值为`Vec<usize>`。核心晶胞包含的原子在`position`中的序号。缺省为空
-- **注意**：原子的序号从0开始
-    
-  - 一个例子：
+
+- `rrs_pbc`：取值`bool`类型。设为`true`时启用RRS-PBC，默认值为`false`。
+- `unit_cell_index`：取值`Vec<usize>`类型。按参考原胞中的原子顺序，列出各原子在有限簇`position`中的索引。索引从 0 开始，须有效且互不重复。
+- `pbc_dim`：取值`usize`类型。周期体系的维数，可取 `1`、`2` 或 `3`，默认值为 `1`。
+- `rrs_pbc_vec`：取值`Vec<f64>`类型。按周期方向依次列出各晶格矢量的三个笛卡尔分量，共`3 * pbc_dim`个数，长度单位由`[geom]`中的`unit`指定。
+- `k_points`：取值`Vec<usize>`类型。按晶格矢量的顺序，为每个周期方向指定一个正整数，表示该方向的 k 点数。例如，二维取`[6, 6]`时，网格共有36个k点。
+- `gamma_center`：取值`bool`类型。默认值为`true`，此时k点网格包含Γ点。设为`false`时，点数大于1的方向平移半个网格间距，单点方向的分数坐标仍为0。
+
+RRS-PBC的**截断范围**须从以下两项中选一项。
+
+- `rrs_pbc_pair_cutoff`按原子间距离截断，取正数，单位同`unit`。
+- `rrs_pbc_cell_layers`按原胞选择范围，取非负整数。`0` 取中央Wigner–Seitz 晶胞，每增加一层就向相邻晶胞扩展一步（按面相邻）。
+
+以二维hBN为例，以下为输入卡的几何片段。第 0、1 号原子构成参考原胞。
+
 ```toml
-    [geom]
-    name = "NH3"
-    unit = "Angstrom"
-    position = """
-        H  0.0  0.0  0.0
-        C  1.1  0.0  0.0
-        C  2.4  0.0  0.0
-        C  3.7  0.0  0.0  # 这个原子属于核心晶胞
-        C  5.0  0.0  0.0  # 这个原子也属于核心晶胞
-        C  6.3  0.0  0.0
-        C  8.0  0.0  0.0
-        H  9.1  0.0  0.0
-    """
-    rrs_pbc = true
-    unit_cell_index = [3,4]
+[geom]
+unit = "Angstrom"
+rrs_pbc = true
+pbc_dim = 2
+unit_cell_index = [0, 1]
+rrs_pbc_vec = [2.5, 0.0, 0.0, 1.25, 2.165063509461097, 0.0]
+rrs_pbc_pair_cutoff = 9.0
+k_points = [48, 48]
 ```
-- `pbc_dim`: 取值为usize。周期性的维度。缺省为1
-  
-- `rrs_pbc_vec`：取值为`Vec<f64>`。周期性体系的晶格矢量。缺省为空
-  - **注意**：每个晶格矢量均为三维，如果周期性的维度不为1，则将所有晶格矢量拼接为一个作为该参数。如果晶格矢量的总长度超过周期性维度对应的长度，将抛出一个警告并忽略多余部分
-  - 一个例子：
-```toml
-    pbc_dim = 2  # 视为二维周期性体系
-    rrs_pbc_vec = [1.0,0.0,0.0,0.0,1.0,0.0,5.14]  # 两个晶格矢量分别为[1.0,0.0,0.0]和[0.0,1.0,0.0]，多余的5.14被忽略
-```
--  `max_step`：取值为`Vec<String>`。从核心晶胞开始作用晶格矢量的最大次数。缺省为空
-   -  **注意**：RRS-PBC算法会从核心晶胞开始按照平移矢量向正负方向各平移至多`max_step`次，匹配元素和位置均符合的晶胞，并跳过不符合的。如果长度超过周期性维度，将忽略多余部分。匹配结果会在`print_level`至少为1时输出，例如：
-```
-    For step path = (-1, 0, 0), found target index = [0, 1, 2, 3]
-    For step path = (0, 0, 0), found target index = [4，5，6，7]
-    For step path = (1, 0, 0), found target index = [8，9，10，11] 
-```
-- `k_points`: 取值为`Vec<usize>`。每个周期性维度下的k点数量。缺省为空
-   - **注意**：k点的选取方法为在倒格矢和倒格矢的反向之间均匀分布，并包含两侧边界。为了确保均匀分布的k点能够覆盖高对称点，推荐将数量设置的大一些
+
+参考原胞的晶体对称性识别需要NumPy和spglib。按Wigner–Seitz晶胞层数选择范围时同时需要SciPy。环境变量`REST_PYTHON`可指定Python解释器。
+
+> **兼容旧输入卡。**`[geom]`中的`max_step`是旧版按整胞平移匹配的非负整数数组。新卡设置`rrs_pbc_pair_cutoff`或`rrs_pbc_cell_layers`后，程序使用新版算法并忽略`max_step`。只设置`max_step` 和`k_points`时，沿用旧版能谱格式，默认打印到标准输出。例如一维`k_points = [100]`取含两端点的 101 个点。
 
 
 # Hessian 矩阵、振动频率与热化学分析相关设置

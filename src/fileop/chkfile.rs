@@ -362,6 +362,14 @@ pub fn geom_from_json(json_str: &str) -> Option<GeomCell> {
         rrs_pbc_vec: MatrixFull::empty(),
         max_step: vec![],
         k_points: vec![],
+        gamma_center: true,
+        rrs_pbc_pair_cutoff: None,
+        rrs_pbc_boundary_buffer: 0.0,
+        rrs_pbc_cell_layers: None,
+        rrs_pbc_edge_layers: None,
+        rrs_pbc_spatial_average: false,
+        rrs_pbc_overlap_check: true,
+        rrs_pbc_overlap_tol: 1.0e-3,
     })
 }
 
