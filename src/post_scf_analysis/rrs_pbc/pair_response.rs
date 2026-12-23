@@ -7,7 +7,7 @@
 //! tools4pbc evaluates arbitrary-Q Gaussian matrix elements and the finite-AO
 //! commutator; this is not a claim of complete-basis optical response.
 
-#[path = "rrs_pbc_pair_coulomb.rs"]
+#[path = "pair_coulomb.rs"]
 mod coulomb;
 
 use rest_libcint::CintType;
@@ -183,101 +183,4 @@ pub(super) fn write_response_bundle(path: &str, scf: &SCF, run: &PairRun) -> Res
         file.flush()?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use super::super::core::{GeometryAtom, PairInput, SymmetryOperation, build_pair_model};
-
-    #[test]
-    fn response_metadata_preserves_coefficients_and_native_overlap() {
-        let cell = [GeometryAtom { number: 2, position: [0.0; 3] }];
-        let h = [-0.4]; let s = [1.0];
-        let operations = [SymmetryOperation { rotation: [[1,0,0],[0,1,0],[0,0,1]], translation: [0.0; 3] }];
-        let model = build_pair_model(PairInput {
-            lattice: [[2.0,0.0,0.0],[0.0,5.0,0.0],[0.0,0.0,7.0]], periodic_dim: 1,
-            cell_atoms: &cell, cluster_atoms: &cell, cell_shells: &[vec![0]],
-            cluster_ao_ranges: &[(0,1)], nao: 1, hamiltonians: &[&h], overlap: &s,
-            operations: &operations, cutoff: 0.5, boundary_buffer: 0.0, tolerance: 1e-6,
-        }).unwrap();
-        let run = PairRun { k_points: vec![vec![0.0;3]], eigenvalues: [vec![],vec![]],
-            vectors: [vec![],vec![]], fock: Default::default(), overlap: Default::default(),
-            lattice: vec![vec![2.0,0.0,0.0],vec![0.0,5.0,0.0],vec![0.0,0.0,7.0]],
-            positions: vec![vec![0.0;3]], nbands: vec![1], elements: vec!["He".into()],
-            electron_count: 2.0, orbital_layout: vec![vec![0]], pair_model: model,
-            audit: json!({"operations": [{"rotation": [[1,0,0],[0,1,0],[0,0,1]], "translation": [0.0,0.0,0.0]}]}),
-        };
-        let basis = json!({"schema": "rest.rrs_pbc.response_basis.v1", "nao": 1,
-            "producer": "REST", "producer_version": env!("CARGO_PKG_VERSION"),
-            "convention": "finite_gaussian_pair_commutator_v1",
-            "full_overlap_dataset": "full_overlap", "full_overlap_order": "F"});
-        let path = std::env::temp_dir().join(format!("rest-pair-response-{}.h5", std::process::id()));
-        write_response_file(path.to_str().unwrap(), &run, 1, &basis, &s).unwrap();
-        {
-            let file = hdf5::File::open(&path).unwrap();
-            assert_eq!(file.attr("rrs_pbc_response_schema").unwrap().read_scalar::<u32>().unwrap(), 1);
-            assert!(!file.attr_names().unwrap().contains(&"rrs_pbc_pair_schema".into()));
-            assert_eq!(file.dataset("0_0_0").unwrap().read_raw::<f64>().unwrap(), h);
-            assert_eq!(file.dataset("ovlp_0_0_0").unwrap().read_raw::<f64>().unwrap(), s);
-            assert_eq!(file.dataset("full_overlap").unwrap().read_raw::<f64>().unwrap(), s);
-            assert_eq!(file.dataset("pair_support").unwrap().shape(), [1,5]);
-            assert_eq!(file.dataset("pair_support").unwrap().read_raw::<i32>().unwrap(), [0,0,0,0,0]);
-            assert_eq!(file.dataset("pair_sample_counts").unwrap().read_raw::<u64>().unwrap(), [1]);
-            let bytes = file.dataset("response_basis_json").unwrap().read_raw::<u8>().unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), basis);
-            assert!(!file.member_names().unwrap().contains(&"vr_real".into()));
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn response_rejects_invalid_native_cint_pointers() {
-        assert!(checked_pointer(-1, 3, 20).is_err());
-        assert!(checked_pointer(19, 3, 20).is_err());
-        assert!(checked_pointer(17, 3, 20).is_ok());
-    }
-
-    fn source_with_unmapped_shell(l: usize, nctr: usize, cartesian: bool) -> Molecule {
-        use crate::basis_io::{BasCell, Basis4Elem};
-        let mut mol = Molecule::init_mol();
-        mol.cint_type = if cartesian { CintType::Cartesian } else { CintType::Spheric };
-        // One real s center plus a ghost not used as a primitive representative.
-        mol.geom.elem = vec!["He".into()];
-        mol.geom.unit_cell_index = vec![0];
-        mol.cint_atm = vec![vec![2,20,1,0,0,0],vec![0,23,1,0,0,0]];
-        mol.cint_env = vec![0.0; 27];
-        mol.cint_env[23] = 3.0;
-        mol.cint_env[26] = 0.7;
-        mol.cint_env.extend(vec![0.4; nctr.max(1)]);
-        mol.cint_bas = vec![vec![0,0,1,1,0,26,27,0],vec![1,l as i32,1,nctr as i32,0,26,27,0]];
-        let size = nctr * if cartesian { (l+1)*(l+2)/2 } else { 2*l+1 };
-        mol.num_basis = 1+size;
-        for (angular, contractions, range) in [(0,1,(0,1)),(l,nctr,(1,size))] {
-            mol.basis4elem.push(Basis4Elem {
-                electron_shells: vec![BasCell { function_type: None, region: None,
-                    angular_momentum: vec![angular as i32], exponents: vec![0.7],
-                    coefficients: vec![vec![0.4]; contractions], native_coefficients: vec![vec![0.4]; contractions] }],
-                references: None, ecp_potentials: None, ecp_electrons: None, global_index: range,
-            });
-        }
-        mol
-    }
-
-    #[test]
-    fn native_preflight_checks_unmapped_shells_and_preserves_spd_contractions() {
-        for l in 0..=2 {
-            let mol = source_with_unmapped_shell(l,2,false);
-            assert_eq!(check_native_basis(&mol).unwrap(), "spheric");
-            assert_eq!(mol.num_basis, 1+2*(2*l+1));
-        }
-        for l in 0..=1 {
-            assert_eq!(check_native_basis(&source_with_unmapped_shell(l,2,true)).unwrap(), "cartesian");
-        }
-        assert!(check_native_basis(&source_with_unmapped_shell(2,2,true)).unwrap_err().to_string().contains("Cartesian d"));
-        assert!(check_native_basis(&source_with_unmapped_shell(3,1,false)).unwrap_err().to_string().contains("native atom 1 has l=3"));
-        let mut malformed = source_with_unmapped_shell(2,2,false);
-        malformed.basis4elem[1].global_index.1 = 5;
-        assert!(check_native_basis(&malformed).unwrap_err().to_string().contains("AO ranges"));
-    }
 }

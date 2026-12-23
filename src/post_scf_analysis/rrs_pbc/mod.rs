@@ -22,10 +22,9 @@ use std::process::Command;
 //use crate::initial_guess::ml_guess::find_current_python;
 
 // Opt-in replacement path; all legacy routines below remain available.
-#[path = "rrs_pbc_pair.rs"]
 mod pair;
 
-include!("rrs_pbc_upstream_spectrum.rs");
+include!("upstream_spectrum.rs");
 
 /// Return k points and spin-up energies. Legacy max_step inputs retain their
 /// historical grid, while pair inputs use the same fractional mesh as the export.

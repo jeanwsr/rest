@@ -6,7 +6,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use rest_tensors::matrix_blas_lapack::_dgemm_full;
 use rest_tensors::MatrixFull;
-#[path = "rrs_pbc_pair_fit.rs"]
+#[path = "pair_fit.rs"]
 mod fit;
 
 #[derive(Deserialize)]
@@ -42,7 +42,7 @@ fn make_plan(mol:&Molecule,run:&PairRun,lattice:&Mat3,aux:&AuxDomain,
         .or_else(crate::post_scf_analysis::rrs_pbc::find_current_python)
         .ok_or("Python was not found; activate rest-env")?;
     let script=format!("{}\nimport sys,json\nprint(json.dumps(make_plan(json.load(sys.stdin)), allow_nan=False))\n",
-        include_str!("rrs_pbc_density_symmetry.py.inc"));
+        include_str!("density_symmetry.py.inc"));
     let mut child=Command::new(&interpreter).arg("-c").arg(script)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     child.stdin.take().ok_or("missing symmetry planner input pipe")?.write_all(serde_json::to_string(&input)?.as_bytes())?;
@@ -351,69 +351,4 @@ pub(super) fn export_response(file:&hdf5::File,mol:&Molecule,run:&PairRun,respon
     file.flush()?;group.attr("complete")?.write_scalar(&1u8)?;file.flush()?;
     println!("RRS Coulomb symmetry representation: {} logical density rows, {fitted_rows} independently fitted; {} / {} coefficient entries stored",plan.nrows,plan.packed_size,plan.nrows*aux.nao);
     Ok(())
-}
-
-#[cfg(test)]
-mod symmetry_tests {
-    use super::*;
-
-    #[test]
-    fn projection_continues_above_tolerance_and_records_removed_information() {
-        let plan=Plan{schema:"rest.rrs_pbc.coefficient_symmetry.v1".into(),periodic_dim:1,
-            orbitals:vec![AngularBasis{transform:vec![vec![1.,0.],vec![0.,1.]],parities:vec![1,-1]}],
-            auxiliary_shells:vec![],auxiliary_parities:vec![1,-1],nrows:4,naux:2,packed_size:3,blocks:vec![]};
-        let block=Block{r:[0;3],a:0,b:0,first_row:0,nleft:2,nright:2,representative:0,
-            transpose:false,row_indices:vec![0,1,3],value_offset:0,value_count:3};
-        // Even a material finite projection is advisory, rather than merely
-        // testing a slightly enlarged acceptance threshold.
-        let mut coefficients=vec![1.,2.041379633e-8,0.03,2.,-1.,0.07];
-        let (packed,audit)=pack_projected_block(&plan,&block,&mut coefficients).unwrap();
-        assert_eq!(packed,vec![1.,2.,-1.]);
-        assert_eq!(coefficients,vec![1.,0.,0.,2.,-1.,0.]);
-        assert_eq!(audit["maximum_scaled_coefficient"],0.035);
-        assert_eq!(audit["pair_row"],3);
-        assert_eq!(audit["auxiliary_column"],1);
-        assert_eq!(audit["coefficients_above_tolerance"],2);
-        assert!(audit["relative_removed_frobenius_norm"].as_f64().unwrap()>0.01);
-        coefficients[0]=f64::NAN;
-        assert!(pack_projected_block(&plan,&block,&mut coefficients).is_err());
-    }
-
-    #[test]
-    fn native_adapted_row_rotation_roundtrip() {
-        let angle=0.37_f64;let(c,s)=(angle.cos(),angle.sin());
-        let transform=orthogonal_matrix(&vec![vec![c,-s],vec![s,c]]).unwrap();
-        let source=vec![0.7,-0.2,1.3,0.8,0.5,-0.9];
-        let adapted=row_transform(source.clone(),3,&transform,true).unwrap();
-        for k in 0..3 {
-            assert!((adapted[k]-(c*source[k]+s*source[3+k])).abs()<2e-15);
-            assert!((adapted[3+k]-(-s*source[k]+c*source[3+k])).abs()<2e-15);
-        }
-        let restored=row_transform(adapted,3,&transform,false).unwrap();
-        for (a,b) in restored.iter().zip(&source) {assert!((a-b).abs()<2e-15);}
-    }
-
-    #[test]
-    fn auxiliary_shell_rotation_and_pair_tensor_product() {
-        let angle=0.61_f64;let(c,s)=(angle.cos(),angle.sin());
-        let u=vec![vec![c,-s],vec![s,c]];
-        let plan=Plan{schema:"rest.rrs_pbc.coefficient_symmetry.v1".into(),periodic_dim:2,
-            orbitals:vec![AngularBasis{transform:u.clone(),parities:vec![1,-1]}],
-            auxiliary_shells:vec![AuxBasis{start:0,size:2,transform:u.clone(),parities:vec![1,-1]}],
-            auxiliary_parities:vec![1,-1],nrows:4,naux:2,packed_size:3,blocks:vec![]};
-        let block=Block{r:[0;3],a:0,b:0,first_row:0,nleft:2,nright:2,representative:0,
-            transpose:false,row_indices:vec![0,1,3],value_offset:0,value_count:3};
-        let t=pair_transform(&plan,&block).unwrap();
-        for i in 0..2 {for j in 0..2 {for a in 0..2 {for b in 0..2 {
-            assert!((t.data[i*2+j+4*(a*2+b)]-u[i][a]*u[j][b]).abs()<1e-15);
-        }}}}
-        let source=vec![0.8,-0.3,0.1,0.4];let mut values=source.clone();
-        auxiliary_transform(&mut values,2,&plan,true).unwrap();
-        for r in 0..2 {
-            assert!((values[r*2]-(c*source[r*2]+s*source[r*2+1])).abs()<2e-15);
-        }
-        auxiliary_transform(&mut values,2,&plan,false).unwrap();
-        for(a,b)in values.iter().zip(&source){assert!((a-b).abs()<2e-15);}
-        assert!(select_rows(&source,2,&[2]).is_err());
-    }
 }

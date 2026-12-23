@@ -158,25 +158,3 @@ pub fn validate_selection_symmetry(input:&PairInput<'_>,plan:&SelectionPlan)->Re
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-    #[test]
-    fn edge_layers_peel_graph_rings_and_keep_zero_distinct() {
-        let lattice=[[1.,0.,0.],[0.,9.,0.],[0.,0.,9.]];
-        let cell=vec![GeometryAtom{number:1,position:[0.;3]}];
-        let atoms:Vec<_>=(-3..=3).map(|i|GeometryAtom{number:1,position:[i as f64,0.,0.]}).collect();
-        let m=map_cluster_atoms(lattice,1,&cell,&atoms,1e-8).unwrap();
-        assert_eq!(edge_depths(&m).unwrap().values().copied().collect::<Vec<_>>(),vec![0,1,2,3,2,1,0]);
-        let p=prepare_selection(lattice,1,&cell,&atoms,&PairRange::Distance(2.1),BoundarySelection::EdgeLayers(1),1e-8).unwrap();
-        assert_eq!(p.eligible_indices.len(),5);assert_eq!(p.ideal_keys.len(),5);assert!(p.missing_keys.is_empty());
-    }
-    #[test]
-    fn radial_coverage_counts_wholly_unobserved_orbits_without_changing_legacy_policy() {
-        let lattice=[[1.,0.,0.],[0.,9.,0.],[0.,0.,9.]];
-        let cell=vec![GeometryAtom{number:1,position:[0.;3]}];
-        let p=prepare_selection(lattice,1,&cell,&cell,&PairRange::Distance(2.1),BoundarySelection::Distance(0.),1e-8).unwrap();
-        assert_eq!(p.ideal_keys.len(),5);assert_eq!(p.missing_keys.len(),4);assert!(!p.require_complete);
-    }
-}

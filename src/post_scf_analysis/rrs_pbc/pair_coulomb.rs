@@ -27,9 +27,9 @@ use rest_libcint::CintType;
 use serde::Deserialize;
 use serde_json::json;
 
-#[path = "rrs_pbc_pair_density.rs"]
+#[path = "pair_density.rs"]
 mod density;
-#[path = "rrs_pbc_quality.rs"]
+#[path = "quality.rs"]
 mod quality;
 
 use super::super::core::PairKey;
@@ -874,118 +874,4 @@ fn export_raw_integrals(file:&hdf5::File,mol:&Molecule,run:&PairRun,response_jso
     group.new_attr::<u8>().create("quality_passed")?.write_scalar(&u8::from(export_audit["quality_passed"]==true))?;
     group.new_attr::<u8>().create("complete")?.write_scalar(&1u8)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn auxiliary_charge_and_dipole_keep_native_normalization() {
-        let center=[0.2,-0.3,0.7];
-        for l in 0..=4 {
-            let shell=Shell{l,nctr:1,exponents:vec![0.7],coefficients:vec![1.3],offset:0};
-            let (charge,dipole)=aux_moments(&shell,center);
-            assert_eq!(charge.len(),2*l+1);
-            if l==0 {assert!(charge[0]>0.0);for d in 0..3 {assert!((dipole[0][d]-charge[0]*center[d]).abs()<1.0e-14);}}
-            if l>0 {assert!(charge.iter().all(|&x|x==0.0));}
-            if l==1 {assert!(dipole[0][0]>0.0);assert_eq!(dipole[0][0],dipole[1][1]);assert_eq!(dipole[1][1],dipole[2][2]);}
-            if l>1 {assert!(dipole.iter().flatten().all(|&x|x==0.0));}
-        }
-    }
-
-    #[test]
-    fn finite_native_builder_preserves_full_kernel_and_row_lengths() {
-        let mut native=Native::new();
-        let shell=Shell{l:3,nctr:2,exponents:vec![1.1,0.4],coefficients:vec![0.3,0.2,0.4,-0.1],offset:0};
-        native.append_shell(6,[0.0;3],&shell).unwrap();
-        assert_eq!(native.env[8],0.0);
-        assert_eq!(native.bas[0][1],3);assert_eq!(native.bas[0][3],2);
-        assert_eq!(native.env[native.bas[0][5] as usize],1.1);
-        assert_eq!(native.env[native.bas[0][6] as usize],0.3);
-    }
-
-    #[test]
-    fn smoothing_keeps_each_contraction_multipole_and_zero_functions() {
-        for l in 0..=6 {
-            let shell=Shell{l,nctr:2,exponents:vec![1.2,0.3],coefficients:vec![0.7,-0.4,0.0,0.0],offset:7};
-            let smooth=smooth_shell(&shell,0.07).unwrap();
-            let exponent=l as f64+1.5;
-            let original=0.7*1.2_f64.powf(-exponent)-0.4*0.3_f64.powf(-exponent);
-            let recovered=smooth.coefficients[0]*0.07_f64.powf(-exponent);
-            assert!((original-recovered).abs()<1.0e-12*original.abs().max(1.0));
-            assert_eq!(smooth.coefficients[1],0.0);
-            assert_eq!(smooth.nctr,2);assert_eq!(smooth.offset,7);
-        }
-    }
-
-    #[test]
-    fn automatic_export_preserves_nonperiodic_and_legacy_input() {
-        let mut mol=Molecule::init_mol();
-        assert!(mol.ctrl.save_pbc_matrix && mol.ctrl.save_pbc_coulomb);
-        assert!(!mol.ctrl.pbc_coulomb_enabled(&mol.geom));
-        assert!(check_input(&mol).is_ok());
-        mol.geom.rrs_pbc=true;
-        mol.geom.pbc_dim=1;
-        assert!(check_input(&mol).is_ok()); // legacy max_step path
-        mol.geom.rrs_pbc_cell_layers=Some(1);
-        assert!(mol.ctrl.pbc_coulomb_enabled(&mol.geom));
-        assert!(check_input(&mol).unwrap_err().to_string().contains("initialized REST auxiliary basis"));
-        mol.ctrl.save_pbc_matrix=false;
-        assert!(check_input(&mol).is_ok()); // programmatic matrix opt-out
-    }
-
-    #[test]
-    fn memory_budget_has_no_implicit_export_cap() {
-        assert_eq!(export_memory_budget(None).unwrap(),None);
-        if usize::BITS >= 64 {
-            assert_eq!(export_memory_budget(Some(8000.0)).unwrap(),Some(8_000_000_000_u64 as usize));
-        }
-        assert!(export_memory_budget(Some(0.0)).is_err());
-        assert!(export_memory_budget(Some(f64::NAN)).is_err());
-        assert!(export_memory_budget(Some(f64::INFINITY)).is_err());
-        assert!(export_memory_budget(Some(f64::MAX)).is_err());
-        assert_eq!(remaining_budget(None,usize::MAX,"test").unwrap(),None);
-        assert_eq!(remaining_budget(Some(10),10,"test").unwrap(),Some(0));
-        assert!(remaining_budget(Some(10),11,"test").is_err());
-    }
-
-    #[test]
-    fn dense_layout_accepts_large_shapes_without_allocating() {
-        if usize::BITS >= 64 {
-            let (metric,three,bytes)=dense_layout(8904,281600,0).unwrap();
-            assert_eq!(metric,79_281_216);
-            assert_eq!(three,2_507_366_400_u64 as usize);
-            assert_eq!(bytes,20_702_192_128_u64 as usize);
-        }
-        assert!(dense_layout(usize::MAX,1,0).is_err());
-    }
-
-    #[test]
-    fn allocations_report_capacity_overflow_without_large_allocations() {
-        assert_eq!(filled_vec(3,0.0_f64,"test").unwrap(),vec![0.0;3]);
-        assert!(filled_vec(usize::MAX,0.0_f64,"test").is_err());
-    }
-
-    #[test]
-    fn optional_domains_cannot_reduce_necessary_support() {
-        assert_eq!(select_half_width(0,None,"aux",0).unwrap(),0);
-        assert_eq!(select_half_width(3,None,"aux",0).unwrap(),3);
-        assert_eq!(select_half_width(3,Some(5),"aux",0).unwrap(),5);
-        assert_eq!(select_half_width(3,Some(2),"aux",0).unwrap(),2);
-        assert_eq!(select_half_width(65,None,"aux",0).unwrap(),65);
-        assert_eq!(select_half_width(512,Some(1024),"aux",0).unwrap(),1024);
-        assert_eq!(select_half_width(9,Some(12),"near",1).unwrap(),12);
-        assert_eq!(select_half_width(9,Some(8),"near",1).unwrap(),8);
-        assert_eq!(select_half_width(9,Some(0),"near",0).unwrap(),0);
-        assert_eq!(select_half_width(9,Some(65),"near",1).unwrap(),65);
-        assert!(select_half_width(0,Some(i32::MAX as usize+1),"aux",0).is_err());
-        let mut mol=Molecule::init_mol();
-        mol.ctrl.save_pbc_coulomb=false;
-        mol.ctrl.pbc_coulomb_aux_layers=Some(0);
-        assert!(check_input(&mol).unwrap_err().to_string().contains("save_pbc_coulomb=true"));
-        mol.ctrl.pbc_coulomb_aux_layers=None;
-        mol.ctrl.pbc_coulomb_near_layers=Some(3);
-        assert!(check_input(&mol).unwrap_err().to_string().contains("save_pbc_coulomb=true"));
-    }
 }

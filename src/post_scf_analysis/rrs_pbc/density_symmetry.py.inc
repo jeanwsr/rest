@@ -538,7 +538,7 @@ def decode_block(packed, plan, index):
 def encode_block(native, plan, index, *, atol=1e-10, rtol=1e-10):
     """Pack one representative and reject nonnumerical symmetry violations.
 
-    This helper is for small-format tests and explicitly controlled conversions.
+    Use this helper for explicitly controlled conversions.
     The production writer validates density moments and fit residuals as well.
     """
     if not np.isfinite(atol) or not np.isfinite(rtol) or atol < 0 or rtol < 0:
@@ -566,37 +566,4 @@ def encode_block(native, plan, index, *, atol=1e-10, rtol=1e-10):
         count = np.count_nonzero(indices)
         result[offset:offset+count] = adapted[row, indices]
         offset += count
-    return result
-
-
-def pack_dense(native, plan, *, atol=1e-10, rtol=1e-10):
-    """Small-test utility; pack and validate a complete native coefficient array."""
-    validate_plan(plan)
-    native = _real(native, "dense coefficients", (plan["nrows"], plan["naux"]))
-    result = np.empty(plan["packed_size"])
-    for index, block in enumerate(plan["blocks"]):
-        if block["representative"] != index:
-            continue
-        first, count = block["first_row"], block["nleft"]*block["nright"]
-        values = encode_block(native[first:first+count], plan, index, atol=atol, rtol=rtol)
-        offset = block["value_offset"]
-        result[offset:offset+len(values)] = values
-    for index, block in enumerate(plan["blocks"]):
-        if not block["transpose"]:
-            continue
-        first, count = block["first_row"], block["nleft"]*block["nright"]
-        if not np.allclose(native[first:first+count], decode_block(result, plan, index), atol=atol, rtol=rtol):
-            raise ValueError("Same-cell reverse pair disagrees with its canonical representative")
-    return result
-
-
-def unpack_dense(packed, plan):
-    """Explicit small-test utility; production consumers stream with decode_block."""
-    validate_plan(plan)
-    if tuple(packed.shape) != (plan["packed_size"],):
-        raise ValueError("Packed dataset size disagrees with metadata")
-    result = np.empty((plan["nrows"], plan["naux"]))
-    for index, block in enumerate(plan["blocks"]):
-        first = block["first_row"]
-        result[first:first+block["nleft"]*block["nright"]] = decode_block(packed, plan, index)
     return result

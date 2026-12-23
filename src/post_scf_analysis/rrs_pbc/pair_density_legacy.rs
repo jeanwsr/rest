@@ -6,7 +6,7 @@
 //! array or local metric is persisted by this representation.
 
 use super::*;
-#[path = "rrs_pbc_pair_fit.rs"]
+#[path = "pair_fit.rs"]
 mod fit;
 
 fn create_coefficients(group: &hdf5::Group, nrows: usize, naux: usize)

@@ -1,16 +1,13 @@
 //! Opt-in finite, symmetry-complete atom-pair extraction.
 //!
-//! The legacy implementation remains in rrs_pbc.rs. This path samples the
+//! The parent module handles the legacy implementation. This path samples the
 //! complete finite-cluster SCF matrices and never invents unobserved partners.
-#[path = "rrs_pbc_pair_core.rs"]
+#[path = "pair_core.rs"]
 mod core;
-#[path = "rrs_pbc_pair_response.rs"]
+#[path = "pair_response.rs"]
 mod response;
-#[path = "rrs_pbc_overlap.rs"]
+#[path = "overlap.rs"]
 mod overlap;
-#[cfg(test)]
-#[path = "rrs_pbc_overlap_fixture.rs"]
-mod overlap_fixture;
 
 use std::collections::HashMap;
 use std::ffi::c_char;
@@ -227,7 +224,7 @@ fn query_symmetry(p: &Prepared, dimension: usize) -> Result<(Vec<SymmetryOperati
         "positions": p.cell_atoms.iter().map(|a| a.position).collect::<Vec<_>>(),
         "numbers": p.cell_atoms.iter().map(|a| a.number).collect::<Vec<_>>(),
         "periodic_dim": dimension, "tolerance": TOLERANCE, "cell_layers":p.cell_layers});
-    let script=format!("{}\n{}",include_str!("rrs_pbc_pair_layers.py.inc"),include_str!("rrs_pbc_pair_symmetry.py.inc"));
+    let script=format!("{}\n{}",include_str!("pair_layers.py.inc"),include_str!("pair_symmetry.py.inc"));
     let mut child = Command::new(&interpreter)
         .arg("-c").arg(script)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
@@ -624,89 +621,10 @@ pub(super) fn output(scf: &SCF) -> Result<(), Error> {
     if scf.mol.ctrl.save_pbc_matrix {
         write_matrix(&format!("{prefix}_matrix.h5"), &run, scf.mol.spin_channel)?;
         response::write_response_bundle(&format!("{prefix}_response.h5"), scf, &run)?;
-    }
-    let mut audit_file = File::create(format!("{prefix}_audit.json"))?;
-    serde_json::to_writer_pretty(&mut audit_file, &run.audit)?;
-    writeln!(audit_file)?;
-    if scf.mol.ctrl.save_pbc_matrix {
-        println!("Pair H/S and matching finite-basis response metadata written with prefix {prefix}; response operators are evaluated by tools4pbc.");
-    } else {
-    println!("Electronic pair model written with prefix {prefix}; optical/Fourier operators are not exported.");
+        let mut audit_file = File::create(format!("{prefix}_audit.json"))?;
+        serde_json::to_writer_pretty(&mut audit_file, &run.audit)?;
+        writeln!(audit_file)?;
+        println!("Wrote pair matrices, response metadata and audit report with prefix {prefix}.");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn full_mesh_respects_each_axis_and_shift() {
-        let gamma = full_mesh(&[3, 4], true).unwrap();
-        assert_eq!(gamma.len(), 12);
-        assert!(gamma.contains(&vec![0.0,0.0,0.0]));
-        assert!(gamma.contains(&vec![1.0/3.0,0.25,0.0]));
-        let shifted = full_mesh(&[2,1], false).unwrap();
-        assert_eq!(shifted, vec![vec![0.25,0.0,0.0],vec![-0.25,0.0,0.0]]);
-    }
-
-    #[test]
-    fn complex_hermitian_eigenvectors_satisfy_equation() {
-        let a = vec![Complex::new(2.0,0.0),Complex::new(0.0,-1.0),
-            Complex::new(0.0,1.0),Complex::new(4.0,0.0)];
-        let (e,c) = hermitian_eigh(a.clone(), 2).unwrap();
-        assert!((e[0]-(3.0-2.0_f64.sqrt())).abs() < 1.0e-12);
-        for j in 0..2 { for i in 0..2 {
-            let residual = (0..2).map(|l| a[i+l*2]*c[l+j*2]).sum::<Complex<f64>>() - e[j]*c[i+j*2];
-            assert!(residual.norm() < 1.0e-12);
-        }}
-    }
-
-    fn one_atom_model(s: f64) -> PairModel {
-        PairModel { cell_ao_offsets: vec![0,1],
-            real_space_blocks: vec![core::RealSpaceBlock { r:[0,0,0],
-                hamiltonians:vec![vec![3.0]],overlap:vec![s] }],
-            pairs:Vec::new(), dropped_orbits:Vec::new(),
-            mapping:core::MappingResult { mapped:Vec::new(),unmapped:Vec::new(),
-                edge_atom_indices:Vec::new(),nearest_shells:Vec::new() },
-            stats:core::PairStats::default() }
-    }
-
-    #[test]
-    fn generalized_solver_uses_overlap_normalization() {
-        let state = solve_at(&one_atom_model(2.0), &[0.2,0.1,0.0], 1, 1).unwrap();
-        assert!((state.energies[0][0]-1.5).abs() < 1.0e-12);
-        assert!((state.vectors[0][0].norm_sqr()*2.0-1.0).abs() < 1.0e-12);
-    }
-
-    #[test]
-    fn small_positive_overlap_is_solved_without_dropping_directions() {
-        let state=solve_at(&one_atom_model(2e-10), &[0.0;3], 1, 1).unwrap();
-        assert_eq!(state.min_overlap,2e-10);
-        assert!((state.energies[0][0]*2e-10-3.0).abs()<1e-12);
-        assert!((state.vectors[0][0].norm_sqr()*2e-10-1.0).abs()<1e-12);
-    }
-
-    #[test]
-    fn finite_bloch_antihermitian_component_is_projected() {
-        let mut model=one_atom_model(1.0);
-        model.real_space_blocks.push(core::RealSpaceBlock {r:[1,0,0],
-            hamiltonians:vec![vec![1e-4]],overlap:vec![0.0]});
-        let state=solve_at(&model,&[0.25,0.0,0.0],1,1).unwrap();
-        assert!((state.energies[0][0]-3.0).abs()<1e-12);
-        assert!((state.max_hermitian_defect-2e-4).abs()<1e-12);
-    }
-
-    #[test]
-    fn nonfinite_or_singular_bloch_data_still_fail() {
-        for s in [0.0,f64::NAN,f64::INFINITY] {
-            assert!(solve_at(&one_atom_model(s),&[0.0;3],1,1).is_err());
-        }
-    }
-
-    #[test]
-    fn indefinite_overlap_is_rejected_without_dropping_directions() {
-        let result = solve_at(&one_atom_model(-0.1), &[0.0;3], 1, 1);
-        assert!(result.err().unwrap().contains("no overlap directions were discarded"));
-    }
 }

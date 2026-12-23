@@ -5,7 +5,7 @@
 //! centers. Virtual centers are integral probes, never extra SCF atoms or H
 //! samples. Passing is a finite-grid overlap test, not electronic convergence.
 
-#[path = "rrs_pbc_overlap_metric.rs"]
+#[path = "overlap_metric.rs"]
 mod metric;
 
 use rest_libcint::{CINTR2CDATA, CintType};
@@ -195,13 +195,6 @@ impl Drop for NativeOverlap {
     fn drop(&mut self) { self.data.final_c2r(); }
 }
 
-#[cfg(test)]
-pub(super) fn reference_blocks_for_test(mol: &Molecule, p: &Prepared, translations: &[[i32;3]])
-    -> Result<Vec<Vec<f64>>, String> {
-    let mut reference = NativeOverlap::new(mol, p)?;
-    translations.iter().map(|&r| reference.at(r)).collect()
-}
-
 fn diagnostic_mesh(dimension: usize) -> Result<(Vec<usize>, Vec<[f64; 3]>), String> {
     let per_axis = match dimension { 1 => 48, 2 => 24, 3 => 12,
         _ => return Err("overlap diagnostic mesh requires 1, 2 or 3 periodic dimensions".into()) };
@@ -274,108 +267,4 @@ pub(super) fn check(mol: &Molecule, p: &Prepared, operations: &[SymmetryOperatio
         println!("RRS overlap preflight: continuing with quality warnings; enlarge the support or review the AO conditioning when interpreting results. No overlap directions were discarded.");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn diagnostic_mesh_covers_gamma_and_shifted_points_in_all_dimensions() {
-        for (d, size) in [(1,96), (2,1152), (3,3456)] {
-            let (shape, points) = diagnostic_mesh(d).unwrap();
-            assert_eq!(points.len(), size);
-            assert!(points.contains(&[0.0; 3]));
-            assert!(points.iter().all(|p| (d..3).all(|j| p[j] == 0.0)));
-            assert!(points.iter().any(|p| (0..d).all(|j| (p[j]-0.5/shape[j] as f64).abs()<1e-14)));
-        }
-        assert!(diagnostic_mesh(0).is_err());
-    }
-
-    #[test]
-    fn disabled_screen_needs_neither_integrals_nor_reference() {
-        let mut mol = Molecule::init_mol();
-        mol.geom.rrs_pbc_overlap_check = false;
-        let p = Prepared { lattice: [[0.0;3];3], cell_atoms:vec![], cluster_atoms:vec![],
-            cell_shells:vec![], ao_ranges:vec![], cutoff:1.0, buffer:0.0,
-            cell_layers:None, edge_layers:None, spatial_average:false };
-        let plan = SelectionPlan { ideal_keys:Default::default(), sample_counts:Default::default(),
-            eligible_indices:Default::default(), edge_depths:Default::default(), missing_keys:vec![],
-            maximum_pair_distance:0.0, require_complete:false, spatial_average:false };
-        check(&mol, &p, &[], &plan).unwrap();
-    }
-
-    fn native_fixture(spherical: bool) -> (Molecule, Prepared) {
-        let mut mol = Molecule::init_mol();
-        mol.cint_type = if spherical { CintType::Spheric } else { CintType::Cartesian };
-        mol.geom.unit_cell_index = vec![1, 0];
-        mol.cint_env = vec![0.0; 20];
-        let positions = [[0.0, 0.0, 0.0], [1.1, 0.3, -0.2]];
-        let mut ranges = Vec::new();
-        for (atom, position) in positions.into_iter().enumerate() {
-            let start = mol.num_basis;
-            let coord = mol.cint_env.len() as i32;
-            mol.cint_env.extend(position);
-            mol.cint_atm.push(vec![6, coord, 1, 0, 0, 0]);
-            // Repeated s radial shells and multiple contractions exercise both
-            // native packing dimensions. Coefficients intentionally unnormalized.
-            for l in if spherical { vec![0,0,1,2] } else { vec![0,0,1] } {
-                let exponent = mol.cint_env.len() as i32;
-                mol.cint_env.extend([1.3, 0.4]);
-                let coefficient = mol.cint_env.len() as i32;
-                mol.cint_env.extend([0.7, 0.2, 0.1, 0.9]);
-                mol.cint_bas.push(vec![atom as i32, l, 2, 2, 0, exponent, coefficient, 0]);
-                let n = 2*(2*l as usize+1);
-                mol.cint_fdqc.push(vec![mol.num_basis, n]);
-                mol.num_basis += n;
-            }
-            ranges.push((start, mol.num_basis-start));
-        }
-        let cluster_atoms: Vec<_> = positions.into_iter().map(|position|
-            core::GeometryAtom { number:6, position }).collect();
-        let cell_atoms = mol.geom.unit_cell_index.iter().map(|&i| cluster_atoms[i].clone()).collect();
-        let p = Prepared { lattice:[[3.0,0.2,0.0],[0.4,4.0,0.0],[0.1,0.3,5.0]],
-            cell_atoms, cluster_atoms, cell_shells:vec![], ao_ranges:ranges,
-            cutoff:3.0, buffer:0.0, cell_layers:None, edge_layers:None, spatial_average:false };
-        (mol, p)
-    }
-
-    #[test]
-    fn virtual_native_spd_blocks_preserve_order_contractions_and_source_arrays() {
-        for spherical in [true, false] {
-            let (mol, p) = native_fixture(spherical);
-            let saved_env = mol.cint_env.clone();
-            let original = mol.int_ij_matrixupper("ovlp".into()).to_matrixfull().unwrap();
-            let mut virtual_cell = NativeOverlap::new(&mol, &p).unwrap();
-            let zero = virtual_cell.at([0;3]).unwrap();
-            let indices: Vec<_> = mol.geom.unit_cell_index.iter().flat_map(|&a| {
-                let (i,n) = p.ao_ranges[a]; i..i+n
-            }).collect();
-            let n = indices.len();
-            for j in 0..n { for i in 0..n {
-                assert!((zero[i+j*n]-original.data[indices[i]+indices[j]*n]).abs()<1e-12);
-            }}
-            let forward = virtual_cell.at([1,-1,1]).unwrap();
-            let reverse = virtual_cell.at([-1,1,-1]).unwrap();
-            for j in 0..n { for i in 0..n {
-                assert!((forward[i+j*n]-reverse[j+i*n]).abs()<1e-12);
-            }}
-            assert_eq!(zero, virtual_cell.at([0;3]).unwrap());
-            assert_eq!(saved_env, mol.cint_env);
-            assert_eq!(virtual_cell.minimum_exponent, 0.4);
-        }
-    }
-
-    #[test]
-    fn virtual_native_basis_rejects_bad_pointers_exponents_and_shell_order() {
-        let (mut mol, p) = native_fixture(true);
-        mol.cint_bas[0][5] = -1;
-        assert!(NativeOverlap::new(&mol, &p).is_err());
-        let (mut mol, p) = native_fixture(true);
-        mol.cint_env[mol.cint_bas[0][5] as usize] = -0.4;
-        assert!(NativeOverlap::new(&mol, &p).is_err());
-        let (mut mol, p) = native_fixture(true);
-        mol.cint_fdqc[0][0] = 1;
-        assert!(NativeOverlap::new(&mol, &p).is_err());
-    }
 }

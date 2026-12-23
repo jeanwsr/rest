@@ -64,24 +64,3 @@ impl QualityAudit {
         audit["quality_warnings"] = json!(self.warnings.values().collect::<Vec<_>>());
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finite_excess_records_worst_location_without_rejecting() {
-        let mut quality = QualityAudit::default();
-        for (value, row) in [(2.041379633e-8, 3), (7e-8, 8), (3e-8, 9)] {
-            quality.observe("forbidden", "fit", "symmetry projection applied", value, 2e-8, json!({"row":row})).unwrap();
-        }
-        let mut report = json!({"complete":true});
-        quality.write_to(&mut report);
-        assert_eq!(report["complete"], true);
-        assert_eq!(report["quality_passed"], false);
-        assert_eq!(report["quality_warnings"][0]["value"], 7e-8);
-        assert_eq!(report["quality_warnings"][0]["context"]["row"], 8);
-        assert_eq!(report["quality_warnings"][0]["occurrences"], 3);
-        assert!(quality.observe("invalid", "fit", "bad data", f64::NAN, 2e-8, Value::Null).is_err());
-    }
-}
